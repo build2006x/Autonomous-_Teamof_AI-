@@ -1,11 +1,14 @@
 """WAR ROOM FastAPI application entry point and REST API routes."""
 
 from contextlib import asynccontextmanager
+import hashlib
+import hmac
 import json
+import os
 import re
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Query, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 
 from .auth import (
@@ -686,7 +689,7 @@ async def approve_incident_fix(
     incident_id: int,
     current_user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    """Once approved by the developer, create a new branch, commit the patch, and open a PR."""
+    """Approve an incident fix: create a new branch, commit the patch, and open a GitHub PR."""
     with get_db() as conn:
         project = ensure_project_for_user(conn, current_user["id"])
         incident = conn.execute(
@@ -695,30 +698,57 @@ async def approve_incident_fix(
         ).fetchone()
     if not incident:
         raise HTTPException(status_code=404, detail="Incident not found.")
-    if not project["github_token"] or not project["repo_full_name"]:
+
+    from agents.locator import DEFAULT_GITHUB_REPO, get_github_token
+
+    github_token = get_github_token() or project["github_token"]
+    repo_full_name = project["repo_full_name"] or (DEFAULT_GITHUB_REPO if github_token else None)
+    if not github_token or not repo_full_name:
         raise HTTPException(
             status_code=400,
-            detail="Connect a GitHub repository to create a branch and open a Pull Request.",
+            detail="Set GITHUB_TOKEN (or connect a GitHub repository) to create a branch and open a Pull Request.",
         )
 
-    patch = json.loads(incident["proposed_patch"] or "{}")
+    serialized_before = _serialize_incident(incident)
+    patch = serialized_before.get("proposed_patch") or {}
+    sandbox_res = serialized_before.get("sandbox_result") or {}
     file_path = patch.get("file_path") or "WAR_ROOM_INCIDENT_FIX.md"
-    new_content = patch.get("new_content") or incident["report_markdown"]
+    unified_diff = patch.get("unified_diff") or patch.get("diff") or ""
+    new_content = patch.get("new_content") or unified_diff or incident["report_markdown"]
 
-    slug = re.sub(r"[^a-z0-9]+", "-", incident["title"].lower()).strip("-")[:28] or "fix"
-    branch_name = f"war-room/fix-{incident_id}-{slug}"
-    commit_msg = f"fix(war-room): {incident['title'][:72]}"
-    pr_title = f"[WAR ROOM] Fix: {incident['title'][:80]}"
+    branch_name = f"fix/incident-{incident_id}"
+    commit_msg = f"fix(incident-{incident_id}): {incident['title'][:72]}"
+    pr_title = f"[WAR ROOM] Fix incident #{incident_id}: {incident['title'][:72]}"
+
+    fn_info = f" (`{patch['function_name']}()`)" if patch.get("function_name") else ""
+    test_status = (sandbox_res.get("status") or ("pass" if sandbox_res.get("passed") else "fail")).upper()
+    tests_passed = sandbox_res.get("tests_passed", 0)
+    tests_run = sandbox_res.get("tests_run", 0)
+    regression = sandbox_res.get("regression_check") or "No regressions reported"
+    failing_tests = sandbox_res.get("failing_tests") or []
+    failing_line = f"- **Failing Tests:** {', '.join(failing_tests)}\n" if failing_tests else ""
+
     pr_body = (
-        f"## Automated Incident Fix — WAR ROOM\n\n"
-        f"{incident['report_markdown']}\n\n"
-        f"---\n*Opened by WAR ROOM after developer approval for review.*"
+        f"## Issue Summary\n"
+        f"- **Incident:** INC-{incident_id} (`{incident['severity']}`)\n"
+        f"- **Title:** {incident['title']}\n"
+        f"- **Summary:** {incident['summary']}\n"
+        f"- **Root Cause:** {incident['root_cause']}\n\n"
+        f"## Changes Made\n"
+        f"- **File:** `{file_path}`{fn_info}\n"
+        f"- **Branch:** `{branch_name}`\n\n"
+        f"```diff\n{unified_diff or '# Patch content committed'}\n```\n\n"
+        f"## Test Results\n"
+        f"- **Status:** `{test_status}` ({tests_passed}/{tests_run} passed)\n"
+        f"- **Regression Check:** {regression}\n"
+        f"{failing_line}"
+        f"\n---\n*Opened by WAR ROOM after developer approval.*"
     )
 
     try:
         pr_info = await github_service.create_fix_branch_and_pr(
-            token=project["github_token"],
-            repo_full_name=project["repo_full_name"],
+            token=github_token,
+            repo_full_name=repo_full_name,
             base_branch=project["repo_default_branch"] or "main",
             new_branch=branch_name,
             file_path=file_path,
@@ -754,7 +784,48 @@ async def approve_incident_fix(
         "ok",
         f"Approved INC-{incident_id}: created branch {pr_info['branch']} & opened PR #{pr_info['pr_number']}",
     )
+    import notifier
+
+    notifier.notify_incident(
+        project_id=project["id"],
+        incident_id=incident_id,
+        event_type="pr_opened",
+        title=incident["title"],
+        summary=incident["summary"],
+        pr_url=pr_info["pr_url"],
+        to_email=current_user["email"],
+        severity=incident["severity"],
+    )
     return {"pr": pr_info, "incident": _serialize_incident(updated)}
+
+
+@app.post("/api/incidents/{incident_id}/reject")
+async def reject_incident_fix(
+    incident_id: int,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Reject an incident fix: marks the incident rejected and pushes nothing to GitHub."""
+    with get_db() as conn:
+        project = ensure_project_for_user(conn, current_user["id"])
+        row = conn.execute(
+            "SELECT id FROM incidents WHERE id = ? AND project_id = ?",
+            (incident_id, project["id"]),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Incident not found.")
+        conn.execute(
+            "UPDATE incidents SET status = 'rejected', resolved_at = ? WHERE id = ?",
+            (utc_now_iso(), incident_id),
+        )
+        updated = conn.execute("SELECT * FROM incidents WHERE id = ?", (incident_id,)).fetchone()
+
+    log_agent_event(
+        project["id"],
+        "pr",
+        "warn",
+        f"Rejected INC-{incident_id} — marked rejected, nothing pushed to GitHub",
+    )
+    return {"incident": _serialize_incident(updated)}
 
 
 @app.post("/api/incidents/{incident_id}/dismiss")
@@ -776,3 +847,245 @@ async def dismiss_incident(
         )
         updated = conn.execute("SELECT * FROM incidents WHERE id = ?", (incident_id,)).fetchone()
     return {"incident": _serialize_incident(updated)}
+
+
+# ---------------------------------------------------------------------------
+# GitHub Webhooks (pull_request & deployment_status)
+# ---------------------------------------------------------------------------
+
+
+def _verify_github_webhook_signature(raw_body: bytes, signature_header: Optional[str]) -> None:
+    secret = os.getenv("GITHUB_WEBHOOK_SECRET")
+    if not secret:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="GITHUB_WEBHOOK_SECRET is not configured on the server.",
+        )
+    if not signature_header or not signature_header.startswith("sha256="):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing or malformed X-Hub-Signature-256 header.",
+        )
+    expected = "sha256=" + hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, signature_header.strip()):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid GitHub webhook signature.",
+        )
+
+
+def _find_incident_for_webhook(
+    conn,
+    pr_number: Optional[int] = None,
+    branch_ref: Optional[str] = None,
+    repo_full_name: Optional[str] = None,
+):
+    if pr_number is not None:
+        row = conn.execute(
+            "SELECT * FROM incidents WHERE pr_number = ? ORDER BY id DESC LIMIT 1",
+            (pr_number,),
+        ).fetchone()
+        if row:
+            return row
+
+    if branch_ref:
+        clean_ref = branch_ref.replace("refs/heads/", "")
+        row = conn.execute(
+            "SELECT * FROM incidents WHERE pr_branch = ? ORDER BY id DESC LIMIT 1",
+            (clean_ref,),
+        ).fetchone()
+        if row:
+            return row
+        m = re.match(r"^fix/incident-(\d+)$", clean_ref)
+        if m:
+            row = conn.execute(
+                "SELECT * FROM incidents WHERE id = ?", (int(m.group(1)),)
+            ).fetchone()
+            if row:
+                return row
+
+    if repo_full_name:
+        row = conn.execute(
+            """
+            SELECT i.*
+            FROM incidents i
+            JOIN projects p ON p.id = i.project_id
+            WHERE p.repo_full_name = ? AND i.status IN ('pr_opened', 'pr_merged', 'pending_approval')
+            ORDER BY i.id DESC
+            LIMIT 1
+            """,
+            (repo_full_name,),
+        ).fetchone()
+        if row:
+            return row
+
+    return conn.execute(
+        "SELECT * FROM incidents WHERE status IN ('pr_opened', 'pr_merged') ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+
+
+@app.post("/webhooks/github")
+async def github_webhook(
+    request: Request,
+    x_github_event: Optional[str] = Header(default=None, alias="X-GitHub-Event"),
+    x_hub_signature_256: Optional[str] = Header(default=None, alias="X-Hub-Signature-256"),
+) -> Dict[str, Any]:
+    """Verify GitHub HMAC-SHA256 signature and handle pull_request & deployment_status events."""
+    raw_body = await request.body()
+    _verify_github_webhook_signature(raw_body, x_hub_signature_256)
+
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload.")
+
+    import notifier
+
+    repo_full_name = (payload.get("repository") or {}).get("full_name")
+
+    if x_github_event == "pull_request":
+        action = payload.get("action")
+        pr = payload.get("pull_request") or {}
+        pr_number = pr.get("number")
+        pr_url = pr.get("html_url")
+        branch_ref = (pr.get("head") or {}).get("ref")
+        merged = bool(pr.get("merged"))
+
+        with get_db() as conn:
+            incident = _find_incident_for_webhook(
+                conn, pr_number=pr_number, branch_ref=branch_ref, repo_full_name=repo_full_name
+            )
+            if not incident:
+                return {"handled": True, "event": "pull_request", "matched_incident": None}
+
+            inc_id = incident["id"]
+            project_id = incident["project_id"]
+            new_status = incident["status"]
+            if action == "closed" and merged:
+                new_status = "pr_merged"
+                conn.execute(
+                    "UPDATE incidents SET status = ?, pr_url = COALESCE(pr_url, ?) WHERE id = ?",
+                    (new_status, pr_url, inc_id),
+                )
+
+        if action == "closed" and merged:
+            log_agent_event(
+                project_id,
+                "webhook",
+                "ok",
+                f"GitHub PR #{pr_number} merged for INC-{inc_id} ({branch_ref})",
+            )
+        elif action == "closed" and not merged:
+            log_agent_event(
+                project_id,
+                "webhook",
+                "warn",
+                f"GitHub PR #{pr_number} closed without merge for INC-{inc_id}",
+            )
+        else:
+            log_agent_event(
+                project_id,
+                "webhook",
+                "info",
+                f"GitHub pull_request ({action}) received for PR #{pr_number} / INC-{inc_id}",
+            )
+
+        return {
+            "handled": True,
+            "event": "pull_request",
+            "action": action,
+            "incident_id": inc_id,
+            "status": new_status,
+        }
+
+    if x_github_event == "deployment_status":
+        dep_status = payload.get("deployment_status") or {}
+        deployment = payload.get("deployment") or {}
+        state = (dep_status.get("state") or "").lower()
+        branch_ref = deployment.get("ref")
+        environment = deployment.get("environment") or "production"
+        target_url = dep_status.get("target_url")
+        description = dep_status.get("description") or ""
+
+        with get_db() as conn:
+            incident = _find_incident_for_webhook(
+                conn, branch_ref=branch_ref, repo_full_name=repo_full_name
+            )
+            if not incident:
+                return {"handled": True, "event": "deployment_status", "matched_incident": None}
+
+            inc_dict = dict(incident)
+            inc_id = inc_dict["id"]
+            project_id = inc_dict["project_id"]
+
+            if state == "success":
+                conn.execute(
+                    "UPDATE incidents SET status = 'deployed', resolved_at = ? WHERE id = ?",
+                    (utc_now_iso(), inc_id),
+                )
+            elif state in ("failure", "error"):
+                conn.execute(
+                    "UPDATE incidents SET status = 'escalated' WHERE id = ?",
+                    (inc_id,),
+                )
+
+        if state == "success":
+            log_agent_event(
+                project_id,
+                "webhook",
+                "ok",
+                f"Deployment succeeded ({environment}) for INC-{inc_id} — marked deployed",
+            )
+            notifier.notify_incident(
+                project_id=project_id,
+                incident_id=inc_id,
+                event_type="deployed",
+                title=inc_dict["title"],
+                summary=f"Fix deployed successfully to {environment}. {description}".strip(),
+                pr_url=inc_dict["pr_url"] or target_url,
+                severity=inc_dict["severity"],
+            )
+            return {
+                "handled": True,
+                "event": "deployment_status",
+                "incident_id": inc_id,
+                "status": "deployed",
+            }
+
+        if state in ("failure", "error"):
+            log_agent_event(
+                project_id,
+                "webhook",
+                "error",
+                f"Deployment {state} ({environment}) for INC-{inc_id} — escalating",
+            )
+            notifier.notify_incident(
+                project_id=project_id,
+                incident_id=inc_id,
+                event_type="escalation",
+                title=f"Deployment Failed: {inc_dict['title']}",
+                summary=f"Deployment to {environment} failed ({state}): {description or 'Check deployment logs.'}",
+                pr_url=inc_dict["pr_url"] or target_url,
+                severity="CRITICAL",
+            )
+            return {
+                "handled": True,
+                "event": "deployment_status",
+                "incident_id": inc_id,
+                "status": "escalated",
+            }
+
+        log_agent_event(
+            project_id,
+            "webhook",
+            "info",
+            f"Deployment status '{state}' ({environment}) received for INC-{inc_id}",
+        )
+        return {
+            "handled": True,
+            "event": "deployment_status",
+            "incident_id": inc_id,
+            "status": inc_dict["status"],
+        }
+
+    return {"handled": False, "event": x_github_event}

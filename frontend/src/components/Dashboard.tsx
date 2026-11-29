@@ -203,6 +203,32 @@ export const Dashboard: React.FC<DashboardProps> = ({
     }
   };
 
+  const handleApproveIncident = async (incidentId: number) => {
+    setBackendError(null);
+    setActionLoading(`approve-${incidentId}`);
+    try {
+      await api.approveIncident(incidentId);
+      await fetchDashboard(true);
+    } catch (err) {
+      setBackendError(err instanceof Error ? err.message : 'Approve & GitHub PR failed');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handleRejectIncident = async (incidentId: number) => {
+    setBackendError(null);
+    setActionLoading(`reject-${incidentId}`);
+    try {
+      await api.rejectIncident(incidentId);
+      await fetchDashboard(true);
+    } catch (err) {
+      setBackendError(err instanceof Error ? err.message : 'Reject failed');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
   const healthBadgeClass =
     project.health_status === 'healthy'
       ? 'badge-healthy'
@@ -806,19 +832,53 @@ export const Dashboard: React.FC<DashboardProps> = ({
                             </div>
                           </div>
 
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
                             <span
                               className={`badge ${
                                 inc.status === 'pr_opened'
                                   ? 'badge-healthy'
                                   : inc.status === 'pending_approval'
                                     ? 'badge-warning'
-                                    : 'badge-neutral'
+                                    : inc.status === 'rejected' || inc.status === 'escalated'
+                                      ? 'badge-danger'
+                                      : 'badge-neutral'
                               }`}
                             >
                               {inc.status}
                             </span>
-                            <button className="btn btn-sm">Inspect</button>
+                            {inc.status === 'pending_approval' && (
+                              <>
+                                <button
+                                  className="btn btn-sm btn-emerald"
+                                  disabled={actionLoading !== null}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleApproveIncident(inc.id);
+                                  }}
+                                >
+                                  {actionLoading === `approve-${inc.id}` ? 'Approving...' : 'Approve'}
+                                </button>
+                                <button
+                                  className="btn btn-sm btn-danger"
+                                  disabled={actionLoading !== null}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleRejectIncident(inc.id);
+                                  }}
+                                >
+                                  {actionLoading === `reject-${inc.id}` ? 'Rejecting...' : 'Reject'}
+                                </button>
+                              </>
+                            )}
+                            <button
+                              className="btn btn-sm"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedIncident(inc);
+                              }}
+                            >
+                              Inspect
+                            </button>
                           </div>
                         </div>
                       ))}

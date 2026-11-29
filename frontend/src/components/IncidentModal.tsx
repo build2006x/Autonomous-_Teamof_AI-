@@ -37,14 +37,14 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
     }
   };
 
-  const handleDismiss = async () => {
+  const handleReject = async () => {
     setError(null);
     setDismissing(true);
     try {
-      const res = await api.dismissIncident(incident.id);
+      const res = await api.rejectIncident(incident.id);
       onUpdated(res.incident);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to dismiss incident');
+      setError(err instanceof Error ? err.message : 'Failed to reject incident');
     } finally {
       setDismissing(false);
     }
@@ -247,11 +247,11 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
         {/* Approval Footer */}
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: 4 }}>
           <button
-            className="btn btn-ghost btn-sm"
-            onClick={handleDismiss}
-            disabled={dismissing || incident.status === 'pr_opened' || incident.status === 'dismissed'}
+            className="btn btn-danger btn-sm"
+            onClick={handleReject}
+            disabled={dismissing || incident.status === 'pr_opened' || incident.status === 'rejected'}
           >
-            {dismissing ? 'Dismissing...' : 'Dismiss'}
+            {dismissing ? 'Rejecting...' : 'Reject'}
           </button>
 
           <div style={{ display: 'flex', gap: 8 }}>
@@ -265,7 +265,7 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
                 disabled={approving}
               >
                 <GitPullRequest size={13} />
-                {approving ? 'Creating Branch & PR...' : 'Approve Fix & Open PR'}
+                {approving ? 'Creating Branch & PR...' : 'Approve & Open PR'}
               </button>
             )}
           </div>

@@ -77,7 +77,17 @@ export interface IncidentReport {
   id: number;
   project_id: number;
   triggered_at: string;
-  status: 'open' | 'analyzing' | 'pending_approval' | 'pr_opened' | 'resolved' | 'dismissed';
+  status:
+    | 'open'
+    | 'analyzing'
+    | 'pending_approval'
+    | 'pr_opened'
+    | 'pr_merged'
+    | 'deployed'
+    | 'resolved'
+    | 'rejected'
+    | 'escalated'
+    | 'dismissed';
   severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW';
   title: string;
   summary: string;
@@ -297,6 +307,11 @@ export const api = {
       pr: { branch: string; pr_number: number; pr_url: string; state: string };
       incident: IncidentReport;
     }>(`/api/incidents/${incidentId}/approve`, { method: 'POST' }),
+
+  rejectIncident: (incidentId: number) =>
+    request<{ incident: IncidentReport }>(`/api/incidents/${incidentId}/reject`, {
+      method: 'POST',
+    }),
 
   dismissIncident: (incidentId: number) =>
     request<{ incident: IncidentReport }>(`/api/incidents/${incidentId}/dismiss`, {

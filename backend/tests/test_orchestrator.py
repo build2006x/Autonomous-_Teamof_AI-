@@ -77,7 +77,7 @@ def test_orchestrator_happy_path_saves_steps_and_pushes_feed():
         assert step_nodes == ["understand", "locate", "generate", "test", "gate", "notify"]
 
         event_stages = [e["stage"] for e in events]
-        assert event_stages == ["understand", "locate", "generate", "test", "gate", "notify"]
+        assert event_stages == ["understand", "locate", "generate", "test", "gate", "notify", "notifier"]
     finally:
         if DB_PATH.exists():
             DB_PATH.unlink()
@@ -85,6 +85,14 @@ def test_orchestrator_happy_path_saves_steps_and_pushes_feed():
 
 def test_orchestrator_retries_and_escalates_on_failed_sandbox(monkeypatch):
     project_id = _setup_test_project()
+    captured_problems = []
+    orig_generate = orchestrator.generate_patch
+
+    def spy_generate(**kwargs):
+        captured_problems.append(kwargs.get("problem_statement", ""))
+        return orig_generate(**kwargs)
+
+    monkeypatch.setattr(orchestrator, "generate_patch", spy_generate)
     monkeypatch.setattr(
         incident_analyzer,
         "_run_sandbox_verification",
@@ -93,10 +101,13 @@ def test_orchestrator_retries_and_escalates_on_failed_sandbox(monkeypatch):
             "tests_run": 2,
             "tests_passed": 0,
             "regression_check": "Verification failed",
-            "logs": ["[sandbox] SyntaxError"],
+            "logs": ["[sandbox] SyntaxError in calc.py"],
         },
     )
     try:
+        assert orchestrator.MAX_RETRIES == 3
+        assert orchestrator.MIN_CONFIDENCE_THRESHOLD == 0.7
+
         incident_id = orchestrator.run_incident_orchestrator(
             project_id=project_id,
             app_url="https://demo.warroom.dev",
@@ -114,9 +125,14 @@ def test_orchestrator_retries_and_escalates_on_failed_sandbox(monkeypatch):
 
         assert inc["status"] == "escalated"
         step_nodes = [s["node"] for s in json.loads(inc["orchestrator_steps"])]
-        assert "escalate" in step_nodes
-        assert step_nodes.count("generate") == orchestrator.MAX_RETRIES + 1
-        assert [e["stage"] for e in events] == step_nodes
+        assert step_nodes[-1] == "escalate"
+        # 1 initial attempt + 3 retries = 4 total generate runs
+        assert step_nodes.count("generate") == 4
+        assert len(captured_problems) == 4
+        # Retries must receive the previous test error feedback
+        assert "Previous test failure (retry 1)" in captured_problems[1]
+        assert "SyntaxError in calc.py" in captured_problems[1]
+        assert [e["stage"] for e in events] == step_nodes + ["notifier"]
     finally:
         if DB_PATH.exists():
             DB_PATH.unlink()

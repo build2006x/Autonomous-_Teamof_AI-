@@ -29,14 +29,24 @@ if BACKEND_ROOT not in sys.path:
     sys.path.insert(0, BACKEND_ROOT)
 
 import incident_analyzer  # noqa: E402
+import notifier  # noqa: E402
 from agents.generator import generate_patch  # noqa: E402
 from agents.locator import DEFAULT_GITHUB_REPO, get_github_token, locate_error_in_repo, locate_in_files  # noqa: E402
+from agents.tester import run_agent4_tester  # noqa: E402
 from agents.understander import understand_stack_trace  # noqa: E402
 from redact import redact_payload  # noqa: E402
-from app.database import get_db, log_agent_event, save_patch, utc_now_iso  # noqa: E402
+from app.database import (  # noqa: E402
+    compute_patch_fingerprint,
+    get_db,
+    get_verified_patch,
+    log_agent_event,
+    save_patch,
+    save_verified_patch,
+    utc_now_iso,
+)
 
-MAX_RETRIES = 2
-MIN_CONFIDENCE_THRESHOLD = 0.6
+MAX_RETRIES = 3
+MIN_CONFIDENCE_THRESHOLD = 0.7
 
 
 class WarRoomState(TypedDict):
@@ -47,8 +57,11 @@ class WarRoomState(TypedDict):
     location: Dict[str, Any]
     patch: Dict[str, Any]
     test_result: Dict[str, Any]
+    last_test_error: str
     retry_count: int
     confidence: float
+    fingerprint: str
+    cache_hit: bool
     decision: str
     steps_log: List[Dict[str, Any]]
 
@@ -246,7 +259,72 @@ def locate_node(state: WarRoomState) -> Dict[str, Any]:
         else [{"path": rf["path"], "snippet": rf.get("content", "")[:1500]} for rf in repo_files]
     )
 
-    next_state = {**state, "location": location, "confidence": confidence}
+    # Compute (exception_type, file, line) fingerprint and check `verified_patches` before generator
+    exc_type = (
+        (primary_exc or {}).get("type")
+        or (problem.get("title") or "UnknownError").split(":", 1)[0].strip()
+    )
+    fingerprint = compute_patch_fingerprint(exc_type, file_path or "", line_number) if file_path else ""
+    cached = get_verified_patch(fingerprint) if fingerprint else None
+
+    if cached:
+        cached_patch: Dict[str, Any] = {
+            "file_path": cached["file_path"],
+            "function_name": cached.get("function_name") or located.get("function"),
+            "unified_diff": cached["unified_diff"],
+            "diff": cached["unified_diff"],
+            "new_content": cached.get("patched_content") or "",
+            "explanation": f"Reused verified patch from cache (fingerprint={fingerprint[:12]}, hits={cached['hit_count']}).",
+            "from_verified_cache": True,
+            "fingerprint": fingerprint,
+        }
+        patch_id = save_patch(
+            incident_id=state["incident_id"],
+            project_id=state["project_id"],
+            attempt=1,
+            file_path=cached_patch["file_path"],
+            function_name=cached_patch.get("function_name") or "",
+            unified_diff=cached_patch["unified_diff"],
+            patched_content=cached_patch["new_content"],
+        )
+        cached_patch["patch_id"] = patch_id
+        cached_patch["attempt"] = 1
+
+        next_state = {
+            **state,
+            "location": location,
+            "patch": cached_patch,
+            "fingerprint": fingerprint,
+            "cache_hit": True,
+            "confidence": confidence,
+        }
+        steps = _record_step(
+            next_state,
+            "locate",
+            "ok",
+            f"Locator found {loc_label} — verified_patches HIT ({fingerprint[:12]}), skipping generator -> sandbox test",
+            updates={
+                "affected_files": json.dumps(affected_files),
+                "code_context": json.dumps(code_context_payload),
+                "proposed_patch": json.dumps(cached_patch),
+            },
+        )
+        return {
+            "location": location,
+            "patch": cached_patch,
+            "fingerprint": fingerprint,
+            "cache_hit": True,
+            "confidence": confidence,
+            "steps_log": steps,
+        }
+
+    next_state = {
+        **state,
+        "location": location,
+        "fingerprint": fingerprint,
+        "cache_hit": False,
+        "confidence": confidence,
+    }
     steps = _record_step(
         next_state,
         "locate",
@@ -257,7 +335,13 @@ def locate_node(state: WarRoomState) -> Dict[str, Any]:
             "code_context": json.dumps(code_context_payload),
         },
     )
-    return {"location": location, "confidence": confidence, "steps_log": steps}
+    return {
+        "location": location,
+        "fingerprint": fingerprint,
+        "cache_hit": False,
+        "confidence": confidence,
+        "steps_log": steps,
+    }
 
 
 def generate_node(state: WarRoomState) -> Dict[str, Any]:
@@ -265,12 +349,15 @@ def generate_node(state: WarRoomState) -> Dict[str, Any]:
     problem = state.get("problem") or {}
     location = state.get("location") or {}
     retry_count = int(state.get("retry_count", 0))
+    last_test_error = (state.get("last_test_error") or "").strip()
     matched_file = location.get("matched_file") or {}
 
     file_path = location.get("file_path") or matched_file.get("path") or "WAR_ROOM_INCIDENT_FIX.md"
     function_name = location.get("function")
     code_snippet = location.get("context") or matched_file.get("content", "")
     problem_statement = problem.get("problem_statement") or problem.get("summary") or problem.get("title", "")
+    if retry_count > 0 and last_test_error:
+        problem_statement = f"{problem_statement}\nPrevious test failure (retry {retry_count}): {last_test_error}"
 
     patch = generate_patch(
         problem_statement=problem_statement,
@@ -292,23 +379,27 @@ def generate_node(state: WarRoomState) -> Dict[str, Any]:
     )
     patch["patch_id"] = patch_id
     patch["attempt"] = attempt
+    if last_test_error:
+        patch["previous_test_error"] = last_test_error
 
     fn_label = f"::{patch['function_name']}()" if patch.get("function_name") else ""
+    retry_note = f" with feedback: {last_test_error[:100]}" if (retry_count > 0 and last_test_error) else ""
     next_state = {**state, "patch": patch}
     steps = _record_step(
         next_state,
         "generate",
         "info",
-        f"Generator saved patch #{patch_id} (attempt {attempt}) for {patch['file_path']}{fn_label}",
+        f"Generator saved patch #{patch_id} (attempt {attempt}) for {patch['file_path']}{fn_label}{retry_note}",
         updates={"proposed_patch": json.dumps(patch)},
     )
     return {"patch": patch, "steps_log": steps}
 
 
 def test_node(state: WarRoomState) -> Dict[str, Any]:
-    """Node 4: Run isolated sandbox verification and regression checks on the patch."""
+    """Node 4 (Agent 4): Run isolated Docker/temp sandbox (`git apply` + `pytest`) and return pass/fail + failing tests."""
     patch = state.get("patch") or {}
-    test_result = incident_analyzer._run_sandbox_verification(patch)
+    repo_path = state.get("incident", {}).get("repo_path")
+    test_result = run_agent4_tester(patch=patch, repo_path=Path(repo_path) if repo_path else None)
 
     confidence = float(state.get("confidence", 0.5))
     if test_result.get("passed"):
@@ -316,42 +407,106 @@ def test_node(state: WarRoomState) -> Dict[str, Any]:
     else:
         confidence = max(0.1, round(confidence - 0.25, 3))
 
+    failing = test_result.get("failing_tests") or []
+    fail_suffix = f" | failing={', '.join(failing[:5])}" if failing else ""
     next_state = {**state, "test_result": test_result, "confidence": confidence}
     steps = _record_step(
         next_state,
         "test",
         "ok" if test_result.get("passed") else "error",
-        f"Sandbox test: {test_result.get('tests_passed', 0)}/{test_result.get('tests_run', 0)} passed — "
-        f"{test_result.get('regression_check', 'done')} (confidence={confidence:.2f})",
+        f"Agent 4 ({test_result.get('execution_mode', 'sandbox')}): {test_result.get('status', 'fail').upper()} — "
+        f"{test_result.get('tests_passed', 0)}/{test_result.get('tests_run', 0)} passed{fail_suffix} "
+        f"(confidence={confidence:.2f})",
         updates={"sandbox_result": json.dumps(test_result)},
     )
     return {"test_result": test_result, "confidence": confidence, "steps_log": steps}
 
 
+def _format_test_error(test_result: Dict[str, Any], confidence: float) -> str:
+    """Summarize test failure or low confidence to feed back into the generator node."""
+    parts: List[str] = []
+    failing = test_result.get("failing_tests") or []
+    if failing:
+        parts.append(f"failing_tests={', '.join(failing)}")
+    reg = test_result.get("regression_check")
+    if reg and not test_result.get("passed"):
+        parts.append(str(reg))
+    logs = test_result.get("logs") or []
+    if logs and not test_result.get("passed"):
+        parts.append(f"log={logs[-1]}")
+    if confidence < MIN_CONFIDENCE_THRESHOLD:
+        parts.append(f"confidence={confidence:.2f} < {MIN_CONFIDENCE_THRESHOLD:.2f}")
+    return "; ".join(parts) or "Sandbox verification failed"
+
+
 def gate_node(state: WarRoomState) -> Dict[str, Any]:
-    """Node 5: Quality gate — decide whether to notify developer, retry patch, or escalate."""
+    """Node 5: Quality gate — require passed tests & confidence >= 0.7; up to 3 retries with test error, else escalate."""
     test_result = state.get("test_result") or {}
     passed = bool(test_result.get("passed"))
     confidence = float(state.get("confidence", 0.0))
     retry_count = int(state.get("retry_count", 0))
+    last_test_error = ""
 
     if passed and confidence >= MIN_CONFIDENCE_THRESHOLD:
         decision = "notify"
         level = "ok"
-        msg = f"Gate PASSED (confidence={confidence:.2f}, retries={retry_count}) -> routing to notify"
+        # Persist passing diff into `verified_patches` keyed by (exception_type, file, line) fingerprint
+        location = state.get("location") or {}
+        problem = state.get("problem") or {}
+        patch = state.get("patch") or {}
+        file_path = location.get("file_path") or patch.get("file_path")
+        unified_diff = patch.get("unified_diff") or patch.get("diff") or ""
+        if file_path and unified_diff:
+            primary_exc = problem.get("primary_exception") or {}
+            exc_type = primary_exc.get("type") or (problem.get("title") or "UnknownError").split(":", 1)[0].strip()
+            fp = save_verified_patch(
+                exception_type=exc_type,
+                file_path=file_path,
+                line_number=location.get("line_number"),
+                function_name=location.get("function") or patch.get("function_name") or "",
+                unified_diff=unified_diff,
+                patched_content=patch.get("new_content") or "",
+            )
+            msg = (
+                f"Gate PASSED (confidence={confidence:.2f} >= {MIN_CONFIDENCE_THRESHOLD:.2f}, "
+                f"retries={retry_count}/{MAX_RETRIES}) — saved verified_patch {fp[:12]} -> routing to notify"
+            )
+        else:
+            msg = (
+                f"Gate PASSED (confidence={confidence:.2f} >= {MIN_CONFIDENCE_THRESHOLD:.2f}, "
+                f"retries={retry_count}/{MAX_RETRIES}) -> routing to notify"
+            )
     elif retry_count < MAX_RETRIES:
         decision = "generate"
         retry_count += 1
+        last_test_error = _format_test_error(test_result, confidence)
         level = "warn"
-        msg = f"Gate RETRY ({retry_count}/{MAX_RETRIES}) — test_passed={passed}, confidence={confidence:.2f} -> regenerating patch"
+        msg = (
+            f"Gate RETRY ({retry_count}/{MAX_RETRIES}) — {last_test_error} "
+            f"-> looping back to generator with test error"
+        )
     else:
         decision = "escalate"
+        last_test_error = _format_test_error(test_result, confidence)
         level = "error"
-        msg = f"Gate FAILED after {retry_count} retries (confidence={confidence:.2f}) -> routing to escalate"
+        msg = (
+            f"Gate LIMIT HIT ({retry_count}/{MAX_RETRIES} retries, confidence={confidence:.2f}) "
+            f"— {last_test_error} -> escalating and stopping"
+        )
 
-    next_state = {**state, "decision": decision, "retry_count": retry_count}
+    next_state = {
+        **state,
+        "decision": decision,
+        "retry_count": retry_count,
+        "last_test_error": last_test_error,
+    }
     steps = _record_step(next_state, "gate", level, msg)
-    return {"decision": decision, "retry_count": retry_count, "steps_log": steps}
+    return {
+        "decision": decision,
+        "retry_count": retry_count,
+        "last_test_error": last_test_error,
+        "steps_log": steps,
+    }
 
 
 def escalate_node(state: WarRoomState) -> Dict[str, Any]:
@@ -384,6 +539,15 @@ def escalate_node(state: WarRoomState) -> Dict[str, Any]:
             "status": "escalated",
             "report_markdown": report_md,
         },
+    )
+    notifier.notify_incident(
+        project_id=state["project_id"],
+        incident_id=state["incident_id"],
+        event_type="escalation",
+        title=problem.get("title", "Incident Escalated"),
+        summary=problem.get("problem_statement") or problem.get("summary") or "",
+        pr_url=None,
+        severity=problem.get("severity", "HIGH"),
     )
     return {"steps_log": steps}
 
@@ -419,7 +583,20 @@ def notify_node(state: WarRoomState) -> Dict[str, Any]:
             "report_markdown": report_md,
         },
     )
+    notifier.notify_incident(
+        project_id=state["project_id"],
+        incident_id=state["incident_id"],
+        event_type="pass",
+        title=problem.get("title", "Incident Fix Verified"),
+        summary=problem.get("problem_statement") or problem.get("summary") or "",
+        pr_url=None,
+        severity=problem.get("severity", "HIGH"),
+    )
     return {"steps_log": steps}
+
+
+def _route_after_locate(state: WarRoomState) -> str:
+    return "test" if state.get("cache_hit") else "generate"
 
 
 def _route_after_gate(state: WarRoomState) -> str:
@@ -440,7 +617,14 @@ def build_war_room_graph():
 
     builder.add_edge(START, "understand")
     builder.add_edge("understand", "locate")
-    builder.add_edge("locate", "generate")
+    builder.add_conditional_edges(
+        "locate",
+        _route_after_locate,
+        {
+            "test": "test",
+            "generate": "generate",
+        },
+    )
     builder.add_edge("generate", "test")
     builder.add_edge("test", "gate")
     builder.add_conditional_edges(
@@ -495,8 +679,11 @@ def run_incident_orchestrator(
         "location": {},
         "patch": {},
         "test_result": {},
+        "last_test_error": "",
         "retry_count": 0,
         "confidence": 0.0,
+        "fingerprint": "",
+        "cache_hit": False,
         "decision": "",
         "steps_log": [],
     }

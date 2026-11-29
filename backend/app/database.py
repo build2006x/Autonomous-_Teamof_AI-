@@ -2,9 +2,10 @@
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import hashlib
 from pathlib import Path
 import sqlite3
-from typing import Iterator
+from typing import Any, Dict, Iterator, Optional
 
 DB_PATH = Path(__file__).resolve().parent.parent / "war_room.db"
 
@@ -135,6 +136,19 @@ def init_db() -> None:
 
             CREATE INDEX IF NOT EXISTS idx_patches_incident_time
                 ON patches(incident_id, id DESC);
+
+            CREATE TABLE IF NOT EXISTS verified_patches (
+                fingerprint TEXT PRIMARY KEY,
+                exception_type TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                line_number INTEGER,
+                function_name TEXT,
+                unified_diff TEXT NOT NULL,
+                patched_content TEXT NOT NULL DEFAULT '',
+                hit_count INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             """
         )
         # Safe migrations for existing databases
@@ -192,6 +206,78 @@ def save_patch(
             ),
         )
         return int(cur.lastrowid)
+
+
+def compute_patch_fingerprint(
+    exception_type: str,
+    file_path: str,
+    line_number: Optional[int],
+) -> str:
+    """Compute a deterministic SHA-256 fingerprint from (exception_type, file_path, line_number)."""
+    raw = f"{(exception_type or 'UnknownError').strip()}|{(file_path or '').strip()}|{line_number if line_number is not None else ''}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def save_verified_patch(
+    exception_type: str,
+    file_path: str,
+    line_number: Optional[int],
+    function_name: str,
+    unified_diff: str,
+    patched_content: str = "",
+) -> str:
+    """Upsert a passing unified diff into `verified_patches` keyed by its fingerprint."""
+    fp = compute_patch_fingerprint(exception_type, file_path, line_number)
+    now = utc_now_iso()
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO verified_patches (
+                fingerprint, exception_type, file_path, line_number, function_name,
+                unified_diff, patched_content, hit_count, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+            ON CONFLICT(fingerprint) DO UPDATE SET
+                function_name = excluded.function_name,
+                unified_diff = excluded.unified_diff,
+                patched_content = excluded.patched_content,
+                updated_at = excluded.updated_at
+            """,
+            (
+                fp,
+                exception_type or "UnknownError",
+                file_path,
+                line_number,
+                function_name,
+                unified_diff,
+                patched_content,
+                now,
+                now,
+            ),
+        )
+    return fp
+
+
+def get_verified_patch(fingerprint: str) -> Optional[Dict[str, Any]]:
+    """Look up a verified patch by fingerprint; increments hit_count on match."""
+    if not fingerprint:
+        return None
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT * FROM verified_patches WHERE fingerprint = ?",
+            (fingerprint,),
+        ).fetchone()
+        if not row:
+            return None
+        conn.execute(
+            "UPDATE verified_patches SET hit_count = hit_count + 1, updated_at = ? WHERE fingerprint = ?",
+            (utc_now_iso(), fingerprint),
+        )
+        updated = conn.execute(
+            "SELECT * FROM verified_patches WHERE fingerprint = ?",
+            (fingerprint,),
+        ).fetchone()
+        return dict(updated) if updated else dict(row)
 
 
 def ensure_project_for_user(conn: sqlite3.Connection, user_id: int) -> sqlite3.Row:
