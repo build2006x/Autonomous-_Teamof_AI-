@@ -163,6 +163,7 @@ export interface DashboardPayload {
 }
 
 const TOKEN_KEY = 'war_room_token';
+const API_BASE = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
 
 export function getStoredToken(): string | null {
   return localStorage.getItem(TOKEN_KEY);
@@ -186,7 +187,8 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     headers['Authorization'] = `Bearer ${token}`;
   }
 
-  const res = await fetch(path, { ...options, headers });
+  const url = path.startsWith('http') ? path : `${API_BASE}${path}`;
+  const res = await fetch(url, { ...options, headers });
   const text = await res.text();
   let data: unknown = null;
   try {
@@ -196,8 +198,22 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   }
 
   if (!res.ok) {
+    if (
+      res.status === 404 &&
+      !API_BASE &&
+      window.location.hostname !== 'localhost' &&
+      window.location.hostname !== '127.0.0.1'
+    ) {
+      throw new Error(
+        'Backend API not connected: set VITE_API_URL in Vercel Environment Variables to your deployed FastAPI backend URL and redeploy.'
+      );
+    }
     const errObj = data as { detail?: string; message?: string } | null;
-    throw new Error(errObj?.detail || errObj?.message || `Request failed (${res.status})`);
+    const err = new Error(errObj?.detail || errObj?.message || `Request failed (${res.status})`) as Error & {
+      status?: number;
+    };
+    err.status = res.status;
+    throw err;
   }
   return data as T;
 }

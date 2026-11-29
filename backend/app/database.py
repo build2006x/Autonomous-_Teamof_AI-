@@ -3,11 +3,12 @@
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
+import os
 from pathlib import Path
 import sqlite3
 from typing import Any, Dict, Iterator, Optional
 
-DB_PATH = Path(__file__).resolve().parent.parent / "war_room.db"
+DB_PATH = Path(os.getenv("WAR_ROOM_DB_PATH", str(Path(__file__).resolve().parent.parent / "war_room.db")))
 
 
 def utc_now_iso() -> str:

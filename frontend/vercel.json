@@ -1,0 +1,16 @@
+{
+  "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": "/api/index.py"
+    },
+    {
+      "source": "/webhooks/(.*)",
+      "destination": "/api/index.py"
+    },
+    {
+      "source": "/((?!api/|webhooks/).*)",
+      "destination": "/index.html"
+    }
+  ]
+}
