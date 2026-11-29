@@ -5,10 +5,31 @@ import hashlib
 import hmac
 import json
 import os
+from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
+
+
+def _load_dotenv_files() -> None:
+    """Load root .env and backend/.env into os.environ (without overwriting existing env vars)."""
+    backend_dir = Path(__file__).resolve().parent.parent
+    for env_path in (backend_dir / ".env", backend_dir.parent / ".env"):
+        if not env_path.is_file():
+            continue
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key and val:
+                os.environ.setdefault(key, val)
+
+
+_load_dotenv_files()
 from fastapi.middleware.cors import CORSMiddleware
 
 from .auth import (

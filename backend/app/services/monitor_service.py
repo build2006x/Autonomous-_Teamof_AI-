@@ -328,6 +328,8 @@ class MonitorManager:
             health_check=safe_health_check,
             sentry_data=safe_sentry_data,
             repo_files=safe_repo_files,
+            repo_full_name=project.get("repo_full_name"),
+            github_token=project.get("github_token"),
         )
 
 

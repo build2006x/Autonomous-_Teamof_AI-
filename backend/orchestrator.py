@@ -18,6 +18,7 @@ and pushes a timestamped event to the Live Agent Feed (`agent_events`).
 """
 
 import json
+import shutil
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, TypedDict
@@ -31,7 +32,13 @@ if BACKEND_ROOT not in sys.path:
 import incident_analyzer  # noqa: E402
 import notifier  # noqa: E402
 from agents.generator import generate_patch  # noqa: E402
-from agents.locator import DEFAULT_GITHUB_REPO, get_github_token, locate_error_in_repo, locate_in_files  # noqa: E402
+from agents.locator import (  # noqa: E402
+    DEFAULT_GITHUB_REPO,
+    clone_repo_to_temp,
+    get_github_token,
+    locate_error_in_repo,
+    locate_in_files,
+)
 from agents.tester import run_agent4_tester  # noqa: E402
 from agents.understander import understand_stack_trace  # noqa: E402
 from redact import redact_payload  # noqa: E402
@@ -398,8 +405,25 @@ def generate_node(state: WarRoomState) -> Dict[str, Any]:
 def test_node(state: WarRoomState) -> Dict[str, Any]:
     """Node 4 (Agent 4): Run isolated Docker/temp sandbox (`git apply` + `pytest`) and return pass/fail + failing tests."""
     patch = state.get("patch") or {}
-    repo_path = state.get("incident", {}).get("repo_path")
-    test_result = run_agent4_tester(patch=patch, repo_path=Path(repo_path) if repo_path else None)
+    inc = state.get("incident") or {}
+    repo_path = inc.get("repo_path")
+    temp_clone: Optional[Path] = None
+
+    try:
+        if not repo_path and inc.get("repo_full_name") and get_github_token(inc.get("github_token")):
+            try:
+                temp_clone = clone_repo_to_temp(
+                    repo=inc["repo_full_name"],
+                    github_token=inc.get("github_token"),
+                )
+                repo_path = str(temp_clone)
+            except Exception:
+                repo_path = None
+
+        test_result = run_agent4_tester(patch=patch, repo_path=Path(repo_path) if repo_path else None)
+    finally:
+        if temp_clone and temp_clone.exists():
+            shutil.rmtree(temp_clone, ignore_errors=True)
 
     confidence = float(state.get("confidence", 0.5))
     if test_result.get("passed"):
@@ -648,6 +672,8 @@ def run_incident_orchestrator(
     health_check: Dict[str, Any],
     sentry_data: Dict[str, Any],
     repo_files: List[Dict[str, Any]],
+    repo_full_name: Optional[str] = None,
+    github_token: Optional[str] = None,
 ) -> int:
     """Create an incident record and execute the full LangGraph orchestration workflow."""
     triggered_at = utc_now_iso()
@@ -674,6 +700,8 @@ def run_incident_orchestrator(
             "health_check": health_check,
             "sentry_data": sentry_data,
             "repo_files": repo_files,
+            "repo_full_name": repo_full_name,
+            "github_token": github_token,
         },
         "problem": {},
         "location": {},

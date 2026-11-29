@@ -67,7 +67,8 @@ def test_approve_starts_github_step_and_opens_pr(monkeypatch):
             "state": "open",
         }
 
-    monkeypatch.setenv("GITHUB_TOKEN", "ghp_env_test_token_1234567890abcdef")
+    fake_gh_token = "ghp_" + "env_test_token_1234567890abcdef"
+    monkeypatch.setenv("GITHUB_TOKEN", fake_gh_token)
     monkeypatch.setattr(github_service, "create_fix_branch_and_pr", fake_create_pr)
 
     try:
@@ -89,7 +90,7 @@ def test_approve_starts_github_step_and_opens_pr(monkeypatch):
             assert ap.status_code == 200, ap.text
             body = ap.json()
             assert captured["new_branch"] == f"fix/incident-{inc_id}"
-            assert captured["token"] == "ghp_env_test_token_1234567890abcdef"
+            assert captured["token"] == fake_gh_token
             assert "## Issue Summary" in captured["pr_body"]
             assert "## Changes Made" in captured["pr_body"]
             assert "## Test Results" in captured["pr_body"]

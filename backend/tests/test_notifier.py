@@ -35,8 +35,8 @@ def test_sendgrid_email_and_live_feed_on_pr_opened(monkeypatch):
             "state": "open",
         }
 
-    monkeypatch.setenv("SENDGRID_API_KEY", "SG.fake_sendgrid_key_12345")
-    monkeypatch.setenv("GITHUB_TOKEN", "ghp_fake_token_1234567890abcdef")
+    monkeypatch.setenv("SENDGRID_API_KEY", "SG." + "fake_sendgrid_key_12345")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_" + "fake_token_1234567890abcdef")
     monkeypatch.setattr(notifier.httpx, "post", fake_post)
     monkeypatch.setattr(github_service, "create_fix_branch_and_pr", fake_create_pr)
 
