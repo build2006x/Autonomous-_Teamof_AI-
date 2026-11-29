@@ -441,6 +441,8 @@ def _serialize_incident(row) -> Dict[str, Any]:
 # Auth & Health Routes
 # ---------------------------------------------------------------------------
 
+@app.get("/api")
+@app.get("/api/")
 @app.get("/api/health")
 async def api_health():
     return {"status": "ok", "service": "WAR ROOM API", "runtime": "vercel"}
