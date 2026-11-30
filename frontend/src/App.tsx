@@ -33,8 +33,10 @@ export const App: React.FC = () => {
         setProject(res.project);
         setView(res.project.setup_complete ? 'dashboard' : 'setup');
       })
-      .catch(() => {
-        setStoredToken(null);
+      .catch((err: Error & { status?: number }) => {
+        if (err?.status === 401) {
+          setStoredToken(null);
+        }
         setView('auth');
       });
   }, []);

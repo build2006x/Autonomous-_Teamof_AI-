@@ -187,11 +187,9 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
           </div>
 
           <div style={{ display: 'flex', gap: 8 }}>
-            {project.setup_complete && (
-              <button className="btn btn-sm" onClick={onComplete}>
-                Go to Dashboard
-              </button>
-            )}
+            <button className="btn btn-sm" onClick={onComplete}>
+              {project.setup_complete ? 'Go to Dashboard' : 'Skip to Dashboard'}
+            </button>
             <button className="btn btn-ghost btn-sm" onClick={onLogout}>
               <LogOut size={14} /> Sign Out
             </button>
