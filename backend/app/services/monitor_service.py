@@ -19,7 +19,7 @@ from redact import redact_payload  # noqa: E402
 from ..database import get_db, log_agent_event, utc_now_iso  # noqa: E402
 from . import github_service, sentry_service  # noqa: E402
 
-DEFAULT_MONITOR_INTERVAL_SECONDS = 300  # 5 minutes
+DEFAULT_MONITOR_INTERVAL_SECONDS = 60  # 1 minute
 
 
 def normalize_url(url: str) -> str:
@@ -220,6 +220,57 @@ class MonitorManager:
                     "error_message": result["error_message"],
                 },
             )
+        else:
+            # Automatic Sentry polling: catch new unresolved Sentry issues even when homepage returns HTTP 200
+            effective_sentry_token = sentry_service.get_sentry_auth_token(project_dict.get("sentry_api_key"))
+            if effective_sentry_token:
+                effective_org = project_dict.get("sentry_org") or sentry_service.DEFAULT_SENTRY_ORG
+                effective_proj = project_dict.get("sentry_project") or sentry_service.DEFAULT_SENTRY_PROJECT
+                try:
+                    sentry_data = await sentry_service.fetch_latest_unresolved_issue(
+                        api_key=effective_sentry_token,
+                        org_slug=effective_org,
+                        project_slug=effective_proj,
+                    )
+                    issue_id = str(sentry_data.get("issue_id") or "")
+                    last_seen_id = str(project_dict.get("last_sentry_issue_id") or "")
+                    if sentry_data.get("fetched") and issue_id and issue_id != last_seen_id:
+                        health_status = "degraded"
+                        with get_db() as conn:
+                            conn.execute(
+                                "UPDATE projects SET last_sentry_issue_id = ?, health_status = ?, updated_at = ? WHERE id = ?",
+                                (issue_id, health_status, utc_now_iso(), project_id),
+                            )
+                        loc_str = (
+                            f"{sentry_data.get('file_path')}:{sentry_data.get('line_number')}"
+                            if sentry_data.get("file_path")
+                            else "no frame location"
+                        )
+                        log_agent_event(
+                            project_id,
+                            "sentry",
+                            "warn",
+                            f"Sentry poll detected new unresolved issue #{issue_id}: {sentry_data.get('error_title')} ({loc_str})",
+                        )
+                        incident_id = await self.trigger_incident_analysis(
+                            project=project_dict,
+                            health_check={
+                                "checked_at": checked_at,
+                                "status_code": result["status_code"],
+                                "latency_ms": result["latency_ms"],
+                                "error_message": f"Sentry issue detected: {sentry_data.get('error_title')}",
+                            },
+                            prefetched_sentry_data=sentry_data,
+                        )
+                    else:
+                        log_agent_event(
+                            project_id,
+                            "sentry",
+                            "info",
+                            f"Sentry poll ({effective_org}/{effective_proj}): no new unresolved issues",
+                        )
+                except Exception as exc:
+                    log_agent_event(project_id, "sentry", "warn", f"Sentry poll skipped: {exc}")
 
         return {
             **result,
@@ -232,15 +283,16 @@ class MonitorManager:
         self,
         project: Dict[str, Any],
         health_check: Dict[str, Any],
+        prefetched_sentry_data: Optional[Dict[str, Any]] = None,
     ) -> int:
         """Fetch Sentry errors/logs -> read GitHub repo code -> run Python analyzer -> save incident."""
         project_id = project["id"]
-        sentry_data: Dict[str, Any] = {"fetched": False, "issues": [], "hint_filenames": []}
+        sentry_data: Dict[str, Any] = prefetched_sentry_data or {"fetched": False, "issues": [], "hint_filenames": []}
         effective_sentry_token = sentry_service.get_sentry_auth_token(project.get("sentry_api_key"))
         effective_sentry_org = project.get("sentry_org") or sentry_service.DEFAULT_SENTRY_ORG
         effective_sentry_proj = project.get("sentry_project") or sentry_service.DEFAULT_SENTRY_PROJECT
 
-        if effective_sentry_token:
+        if prefetched_sentry_data is None and effective_sentry_token:
             log_agent_event(
                 project_id,
                 "sentry",
@@ -280,13 +332,20 @@ class MonitorManager:
                     "hint_filenames": [],
                 }
                 log_agent_event(project_id, "sentry", "error", f"Sentry API request failed: {exc}")
-        else:
+        elif prefetched_sentry_data is None:
             log_agent_event(
                 project_id,
                 "sentry",
                 "warn",
                 "SENTRY_AUTH_TOKEN not set in env and no project Sentry key configured; skipping Sentry fetch",
             )
+
+        if sentry_data.get("fetched") and sentry_data.get("issue_id"):
+            with get_db() as conn:
+                conn.execute(
+                    "UPDATE projects SET last_sentry_issue_id = ? WHERE id = ?",
+                    (str(sentry_data["issue_id"]), project_id),
+                )
 
         repo_files = []
         if project.get("github_token") and project.get("repo_full_name"):

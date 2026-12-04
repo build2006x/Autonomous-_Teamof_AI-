@@ -31,11 +31,13 @@ def _load_dotenv_files() -> None:
 
 _load_dotenv_files()
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
 
 from .auth import (
     create_access_token,
     get_current_user,
     hash_password,
+    verify_approval_token,
     verify_password,
 )
 from .database import ensure_project_for_user, get_db, init_db, log_agent_event, utc_now_iso
@@ -83,6 +85,7 @@ def _serialize_project(row) -> Dict[str, Any]:
         "github_username": d["github_username"],
         "repo_full_name": d["repo_full_name"],
         "repo_default_branch": d["repo_default_branch"] or "main",
+        "recovery_branch": d.get("recovery_branch"),
         "sentry_configured": bool(d["sentry_api_key"] and d["sentry_verified"]),
         "sentry_verified": bool(d["sentry_verified"]),
         "sentry_org": d["sentry_org"],
@@ -413,6 +416,30 @@ async def configure_sentry(
     }
 
 
+@app.post("/api/sentry/select-project")
+async def select_sentry_project(
+    payload: Dict[str, str],
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Save the chosen Sentry organization & project slug (e.g. balance-6w / clash) immediately."""
+    org_slug = (payload.get("sentry_org") or "").strip()
+    proj_slug = (payload.get("sentry_project") or "").strip()
+    if not org_slug or not proj_slug:
+        raise HTTPException(status_code=400, detail="Both sentry_org and sentry_project are required.")
+    with get_db() as conn:
+        project = ensure_project_for_user(conn, current_user["id"])
+        conn.execute(
+            """
+            UPDATE projects
+            SET sentry_org = ?, sentry_project = ?, last_sentry_issue_id = NULL, updated_at = ?
+            WHERE id = ?
+            """,
+            (org_slug, proj_slug, utc_now_iso(), project["id"]),
+        )
+        updated = conn.execute("SELECT * FROM projects WHERE id = ?", (project["id"],)).fetchone()
+    return {"project": _serialize_project(updated)}
+
+
 # ---------------------------------------------------------------------------
 # Step 4: Application URL Verification
 # ---------------------------------------------------------------------------
@@ -705,14 +732,27 @@ async def list_incident_patches(
     return {"patches": [dict(r) for r in rows]}
 
 
-@app.post("/api/incidents/{incident_id}/approve")
-async def approve_incident_fix(
-    incident_id: int,
-    current_user: Dict[str, Any] = Depends(get_current_user),
-) -> Dict[str, Any]:
-    """Approve an incident fix: create a new branch, commit the patch, and open a GitHub PR."""
+def _resolve_recovery_branch(project: Dict[str, Any], repo_full_name: str) -> str:
+    """Return one persistent recovery branch per application, creating & saving its name once."""
+    if project.get("recovery_branch"):
+        return str(project["recovery_branch"])
+    repo_slug = re.sub(r"[^a-z0-9]+", "-", repo_full_name.split("/")[-1].lower()).strip("-")[:32] or "app"
+    branch_name = f"war-room/recovery-{repo_slug}"
     with get_db() as conn:
-        project = ensure_project_for_user(conn, current_user["id"])
+        conn.execute(
+            "UPDATE projects SET recovery_branch = ?, updated_at = ? WHERE id = ?",
+            (branch_name, utc_now_iso(), project["id"]),
+        )
+    return branch_name
+
+
+async def _execute_approve_incident(
+    incident_id: int,
+    project: Dict[str, Any],
+    user_email: Optional[str] = None,
+    approved_via: str = "dashboard",
+) -> Dict[str, Any]:
+    with get_db() as conn:
         incident = conn.execute(
             "SELECT * FROM incidents WHERE id = ? AND project_id = ?",
             (incident_id, project["id"]),
@@ -722,12 +762,12 @@ async def approve_incident_fix(
 
     from agents.locator import DEFAULT_GITHUB_REPO, get_github_token
 
-    github_token = get_github_token() or project["github_token"]
-    repo_full_name = project["repo_full_name"] or (DEFAULT_GITHUB_REPO if github_token else None)
+    github_token = get_github_token() or project.get("github_token")
+    repo_full_name = project.get("repo_full_name") or (DEFAULT_GITHUB_REPO if github_token else None)
     if not github_token or not repo_full_name:
         raise HTTPException(
             status_code=400,
-            detail="Set GITHUB_TOKEN (or connect a GitHub repository) to create a branch and open a Pull Request.",
+            detail="Set GITHUB_TOKEN (or connect a GitHub repository) to commit to the recovery branch and open a Pull Request.",
         )
 
     serialized_before = _serialize_incident(incident)
@@ -737,9 +777,10 @@ async def approve_incident_fix(
     unified_diff = patch.get("unified_diff") or patch.get("diff") or ""
     new_content = patch.get("new_content") or unified_diff or incident["report_markdown"]
 
-    branch_name = f"fix/incident-{incident_id}"
+    # Maintain one persistent recovery branch per application across all approved fixes
+    branch_name = _resolve_recovery_branch(project, repo_full_name)
     commit_msg = f"fix(incident-{incident_id}): {incident['title'][:72]}"
-    pr_title = f"[WAR ROOM] Fix incident #{incident_id}: {incident['title'][:72]}"
+    pr_title = f"[WAR ROOM] Recovery fixes for {repo_full_name.split('/')[-1]} (latest: INC-{incident_id})"
 
     fn_info = f" (`{patch['function_name']}()`)" if patch.get("function_name") else ""
     test_status = (sandbox_res.get("status") or ("pass" if sandbox_res.get("passed") else "fail")).upper()
@@ -757,20 +798,20 @@ async def approve_incident_fix(
         f"- **Root Cause:** {incident['root_cause']}\n\n"
         f"## Changes Made\n"
         f"- **File:** `{file_path}`{fn_info}\n"
-        f"- **Branch:** `{branch_name}`\n\n"
+        f"- **Recovery Branch:** `{branch_name}`\n\n"
         f"```diff\n{unified_diff or '# Patch content committed'}\n```\n\n"
         f"## Test Results\n"
         f"- **Status:** `{test_status}` ({tests_passed}/{tests_run} passed)\n"
         f"- **Regression Check:** {regression}\n"
         f"{failing_line}"
-        f"\n---\n*Opened by WAR ROOM after developer approval.*"
+        f"\n---\n*Approved via {approved_via} and pushed to persistent recovery branch by WAR ROOM.*"
     )
 
     try:
         pr_info = await github_service.create_fix_branch_and_pr(
             token=github_token,
             repo_full_name=repo_full_name,
-            base_branch=project["repo_default_branch"] or "main",
+            base_branch=project.get("repo_default_branch") or "main",
             new_branch=branch_name,
             file_path=file_path,
             new_content=new_content,
@@ -799,11 +840,12 @@ async def approve_incident_fix(
         )
         updated = conn.execute("SELECT * FROM incidents WHERE id = ?", (incident_id,)).fetchone()
 
+    pr_verb = "updated" if pr_info.get("pr_updated") else "opened"
     log_agent_event(
         project["id"],
         "pr",
         "ok",
-        f"Approved INC-{incident_id}: created branch {pr_info['branch']} & opened PR #{pr_info['pr_number']}",
+        f"Approved INC-{incident_id} ({approved_via}): committed to {pr_info['branch']} & {pr_verb} PR #{pr_info['pr_number']}",
     )
     import notifier
 
@@ -814,10 +856,86 @@ async def approve_incident_fix(
         title=incident["title"],
         summary=incident["summary"],
         pr_url=pr_info["pr_url"],
-        to_email=current_user["email"],
+        to_email=user_email,
         severity=incident["severity"],
     )
     return {"pr": pr_info, "incident": _serialize_incident(updated)}
+
+
+@app.post("/api/incidents/{incident_id}/approve")
+async def approve_incident_fix(
+    incident_id: int,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Approve an incident fix: commit to the app's persistent recovery branch and create or update the PR."""
+    with get_db() as conn:
+        project = dict(ensure_project_for_user(conn, current_user["id"]))
+    return await _execute_approve_incident(
+        incident_id=incident_id,
+        project=project,
+        user_email=current_user["email"],
+        approved_via="dashboard",
+    )
+
+
+@app.get("/api/incidents/{incident_id}/email-decision", response_class=HTMLResponse)
+async def email_incident_decision(
+    incident_id: int,
+    token: str = Query(..., min_length=10),
+) -> HTMLResponse:
+    """One-click signed email Approve/Reject handler triggered from SendGrid notification emails."""
+    payload = verify_approval_token(token)
+    if not payload or int(payload.get("incident_id", -1)) != incident_id:
+        raise HTTPException(status_code=401, detail="Invalid or expired email approval token.")
+
+    user_id = int(payload["user_id"])
+    action = payload["action"]
+
+    with get_db() as conn:
+        user_row = conn.execute("SELECT id, email FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not user_row:
+            raise HTTPException(status_code=404, detail="User not found.")
+        project = dict(ensure_project_for_user(conn, user_id))
+        incident = conn.execute(
+            "SELECT * FROM incidents WHERE id = ? AND project_id = ?",
+            (incident_id, project["id"]),
+        ).fetchone()
+    if not incident:
+        raise HTTPException(status_code=404, detail="Incident not found.")
+
+    if action == "reject":
+        with get_db() as conn:
+            conn.execute(
+                "UPDATE incidents SET status = 'rejected', resolved_at = ? WHERE id = ?",
+                (utc_now_iso(), incident_id),
+            )
+        log_agent_event(
+            project["id"],
+            "pr",
+            "warn",
+            f"Rejected INC-{incident_id} via email — nothing pushed to GitHub",
+        )
+        return HTMLResponse(
+            f"<html><body style='background:#0d1117;color:#e6edf3;font-family:monospace;padding:32px;'>"
+            f"<h2>WAR ROOM — Incident INC-{incident_id} Rejected</h2>"
+            f"<p>No branch or commit was pushed to GitHub.</p>"
+            f"</body></html>"
+        )
+
+    result = await _execute_approve_incident(
+        incident_id=incident_id,
+        project=project,
+        user_email=user_row["email"],
+        approved_via="email",
+    )
+    pr = result["pr"]
+    return HTMLResponse(
+        f"<html><body style='background:#0d1117;color:#e6edf3;font-family:monospace;padding:32px;'>"
+        f"<h2 style='color:#3fb950;'>WAR ROOM — Incident INC-{incident_id} Approved</h2>"
+        f"<p>Committed to persistent recovery branch <code>{pr['branch']}</code>.</p>"
+        f"<p>Pull Request #{pr['pr_number']}: <a style='color:#58a6ff;' href='{pr['pr_url']}'>{pr['pr_url']}</a></p>"
+        f"</body></html>"
+    )
 
 
 @app.post("/api/incidents/{incident_id}/reject")

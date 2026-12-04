@@ -412,11 +412,24 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
 
               {sentryProjects.length > 0 && (
                 <div className="field">
-                  <label>Sentry Project</label>
+                  <label>Sentry Project (auto-saves on selection)</label>
                   <select
                     className="input"
                     value={selectedSentry}
-                    onChange={(e) => setSelectedSentry(e.target.value)}
+                    onChange={async (e) => {
+                      const val = e.target.value;
+                      setSelectedSentry(val);
+                      const [org, proj] = val.split('/');
+                      if (org && proj) {
+                        try {
+                          const saved = await api.selectSentryProject(org, proj);
+                          onProjectUpdated(saved.project);
+                          setSuccessMsg(`Active Sentry project set to ${org} / ${proj}.`);
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : 'Failed to switch Sentry project');
+                        }
+                      }
+                    }}
                   >
                     {sentryProjects.map((p) => (
                       <option key={`${p.organization_slug}/${p.slug}`} value={`${p.organization_slug}/${p.slug}`}>

@@ -1,10 +1,14 @@
 """
 Patch Generator Agent for WAR ROOM.
 
-Input: problem statement and code snippet (plus optional file path / function name / full content).
-Output: a unified diff ONLY, strictly limited to the located function.
+Input: problem statement, code snippet, and optional related code context.
+Output: a minimal unified diff ONLY, strictly limited to the located function,
+plus the exact patched file content (`new_content`) with the diff applied.
 
-Always redacts inputs via redact.py before any optional LLM call.
+Handles both simple and medium-level runtime bugs (ZeroDivisionError, KeyError,
+IndexError, AttributeError/NoneType, TypeError, ValueError) and applies LLM
+unified diffs directly to `new_content` while verifying no unrelated code outside
+the located function was modified.
 """
 
 import ast
@@ -23,6 +27,7 @@ if BACKEND_ROOT not in sys.path:
 from redact import redact_text  # noqa: E402
 
 _NUMBERED_LINE_RE = re.compile(r"^\s*\d+\s+(?:>>|  )\s?(.*)$")
+_HUNK_HEADER_RE = re.compile(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@")
 
 
 def _strip_line_numbers(code_snippet: str) -> str:
@@ -66,19 +71,91 @@ def _find_python_function_span(
     return candidates[0] if candidates else None
 
 
+def apply_unified_diff(
+    source: str,
+    unified_diff: str,
+    allowed_span: Optional[Tuple[int, int]] = None,
+) -> Optional[str]:
+    """Apply a unified diff in memory to `source`, verifying edits stay within `allowed_span`."""
+    if not unified_diff or "@@ " not in unified_diff:
+        return None
+
+    orig_lines = source.splitlines()
+    diff_lines = unified_diff.splitlines()
+
+    hunks: List[Tuple[int, int, List[str]]] = []
+    idx = 0
+    while idx < len(diff_lines):
+        m = _HUNK_HEADER_RE.match(diff_lines[idx])
+        if m:
+            old_start = int(m.group(1))
+            old_count = int(m.group(2)) if m.group(2) is not None else 1
+            idx += 1
+            body: List[str] = []
+            while idx < len(diff_lines) and not diff_lines[idx].startswith(("@@ ", "--- ", "+++ ")):
+                body.append(diff_lines[idx])
+                idx += 1
+            hunks.append((old_start, old_count, body))
+        else:
+            idx += 1
+
+    if not hunks:
+        return None
+
+    # Verify every changed line falls within the located function span (no unrelated code modified)
+    if allowed_span is not None:
+        span_start, span_end = allowed_span
+        for old_start, _, body in hunks:
+            cur_line = old_start
+            for bl in body:
+                if bl.startswith("-"):
+                    if not (span_start <= cur_line <= span_end):
+                        return None
+                    cur_line += 1
+                elif bl.startswith("+"):
+                    if not (span_start <= cur_line <= span_end + 1):
+                        return None
+                else:
+                    cur_line += 1
+
+    # Apply hunks in reverse order so line indices don't shift
+    result = list(orig_lines)
+    for old_start, old_count, body in reversed(hunks):
+        pos = max(0, old_start - 1)
+        expected_old = [bl[1:] for bl in body if not bl.startswith("+") and bl != r"\ No newline at end of file"]
+        replacement = [bl[1:] for bl in body if not bl.startswith("-") and bl != r"\ No newline at end of file"]
+
+        # Exact or fuzzy window match near pos
+        slice_end = pos + len(expected_old)
+        if result[pos:slice_end] == expected_old:
+            result[pos:slice_end] = replacement
+        else:
+            # Search +-5 lines for context match
+            matched_pos = None
+            for offset in range(-5, 6):
+                cand = pos + offset
+                if cand >= 0 and result[cand : cand + len(expected_old)] == expected_old:
+                    matched_pos = cand
+                    break
+            if matched_pos is None:
+                return None
+            result[matched_pos : matched_pos + len(expected_old)] = replacement
+
+    return "\n".join(result) + ("\n" if source.endswith("\n") else "")
+
+
 def _patch_function_lines_python(
     func_lines: List[str],
     problem_statement: str,
     rel_error_idx: Optional[int] = None,
 ) -> List[str]:
-    """Apply a minimal, safe defensive fix strictly inside the located Python function body."""
+    """Apply a minimal, safe fix strictly inside the located Python function body (simple & medium bugs)."""
     if not func_lines:
         return func_lines
 
     patched = list(func_lines)
     lower_prob = (problem_statement or "").lower()
 
-    # Determine indentation of the function body
     body_start = 1
     while body_start < len(patched) and not patched[body_start].strip():
         body_start += 1
@@ -87,40 +164,87 @@ def _patch_function_lines_python(
         leading = len(patched[body_start]) - len(patched[body_start].lstrip(" "))
         body_indent = " " * max(4, leading)
 
-    # Case 1: ZeroDivisionError — add zero-denominator check right before the division line
+    def _pick_target(predicate) -> Optional[int]:
+        if rel_error_idx is not None and body_start <= rel_error_idx < len(patched):
+            if predicate(patched[rel_error_idx]):
+                return rel_error_idx
+        for i in range(body_start, len(patched)):
+            if not patched[i].lstrip().startswith("#") and predicate(patched[i]):
+                return i
+        return None
+
+    # 1. ZeroDivisionError — guard denominator == 0
     if "zerodivisionerror" in lower_prob or "division by zero" in lower_prob:
-        target_idx = rel_error_idx if (rel_error_idx is not None and 0 < rel_error_idx < len(patched)) else None
-        if target_idx is None:
-            for idx in range(body_start, len(patched)):
-                if "/" in patched[idx] and not patched[idx].lstrip().startswith("#"):
-                    target_idx = idx
-                    break
+        target_idx = _pick_target(lambda ln: "/" in ln and "//" not in ln)
         if target_idx is not None:
             line_text = patched[target_idx]
             indent = " " * (len(line_text) - len(line_text.lstrip(" ")))
             div_match = re.search(r"/\s*([A-Za-z_][A-Za-z0-9_.]*)", line_text)
-            denom = div_match.group(1) if div_match else None
-            if denom:
-                guard = f"{indent}if {denom} == 0:\n{indent}    return 0"
-                patched.insert(target_idx, guard)
+            if div_match:
+                denom = div_match.group(1)
+                patched.insert(target_idx, f"{indent}if {denom} == 0:\n{indent}    return 0")
                 return "\n".join(patched).splitlines()
 
-    # Case 2: KeyError — replace direct dict indexing with safe .get() if found
+    # 2. KeyError — replace direct dict indexing with safe .get()
     if "keyerror" in lower_prob:
-        for idx in range(body_start, len(patched)):
-            m = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\[(['\"][^'\"]+['\"])\]", patched[idx])
-            if m and "=" not in patched[idx].split(m.group(0))[1][:2]:
-                patched[idx] = patched[idx].replace(m.group(0), f"{m.group(1)}.get({m.group(2)})", 1)
+        target_idx = _pick_target(lambda ln: bool(re.search(r"[A-Za-z_][A-Za-z0-9_]*\[['\"][^'\"]+['\"]\]", ln)))
+        if target_idx is not None:
+            m = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\[(['\"][^'\"]+['\"])\]", patched[target_idx])
+            if m and not patched[target_idx].split(m.group(0), 1)[1].lstrip().startswith("="):
+                patched[target_idx] = patched[target_idx].replace(
+                    m.group(0), f"{m.group(1)}.get({m.group(2)})", 1
+                )
                 return patched
 
-    # Case 3: General defensive try/except guard strictly around the function body
+    # 3. AttributeError / NoneType — guard receiver is None
+    if "attributeerror" in lower_prob or "nonetype" in lower_prob:
+        target_idx = _pick_target(lambda ln: bool(re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\.[A-Za-z_][A-Za-z0-9_]*", ln)))
+        if target_idx is not None:
+            line_text = patched[target_idx]
+            indent = " " * (len(line_text) - len(line_text.lstrip(" ")))
+            m = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\.[A-Za-z_][A-Za-z0-9_]*", line_text)
+            if m and m.group(1) not in ("self", "cls", "os", "re", "json", "sys"):
+                obj = m.group(1)
+                patched.insert(target_idx, f"{indent}if {obj} is None:\n{indent}    return None")
+                return "\n".join(patched).splitlines()
+
+    # 4. IndexError — guard empty sequence / out-of-range index
+    if "indexerror" in lower_prob or "out of range" in lower_prob:
+        target_idx = _pick_target(lambda ln: bool(re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\[([^\]]+)\]", ln)))
+        if target_idx is not None:
+            line_text = patched[target_idx]
+            indent = " " * (len(line_text) - len(line_text.lstrip(" ")))
+            m = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\[([^\]]+)\]", line_text)
+            if m:
+                seq, idx_expr = m.group(1), m.group(2).strip()
+                patched.insert(
+                    target_idx,
+                    f"{indent}if not {seq} or (isinstance({idx_expr}, int) and abs({idx_expr}) >= len({seq})):\n{indent}    return None",
+                )
+                return "\n".join(patched).splitlines()
+
+    # 5. TypeError / ValueError — guard None operands or invalid numeric casts
+    if "typeerror" in lower_prob or "valueerror" in lower_prob:
+        target_idx = _pick_target(lambda ln: bool(re.search(r"\b(?:int|float)\s*\(([^)]+)\)", ln)))
+        if target_idx is not None:
+            line_text = patched[target_idx]
+            indent = " " * (len(line_text) - len(line_text.lstrip(" ")))
+            patched[target_idx] = (
+                f"{indent}try:\n"
+                f"    {line_text}\n"
+                f"{indent}except (TypeError, ValueError):\n"
+                f"{indent}    return 0"
+            )
+            return "\n".join(patched).splitlines()
+
+    # 6. General fallback: defensive try/except strictly inside the located function
     header = patched[:body_start]
     body = patched[body_start:]
     if not body:
         return patched
 
     indented_body = [f"    {ln}" if ln.strip() else ln for ln in body]
-    guarded = (
+    return (
         header
         + [f"{body_indent}try:"]
         + indented_body
@@ -129,11 +253,9 @@ def _patch_function_lines_python(
             f'{body_indent}    raise RuntimeError(f"Handled failure in located function: {{exc}}") from exc',
         ]
     )
-    return guarded
 
 
 def _patch_function_lines_generic(func_lines: List[str], problem_statement: str) -> List[str]:
-    """Minimal guard inside a non-Python function (JS/TS/etc.)."""
     if len(func_lines) < 2:
         return func_lines
     patched = list(func_lines)
@@ -149,7 +271,6 @@ def _patch_function_lines_generic(func_lines: List[str], problem_statement: str)
 
 
 def _extract_unified_diff_only(raw_text: str) -> Optional[str]:
-    """Strip any markdown fences or prose and return strictly the unified diff."""
     cleaned = raw_text.strip()
     if "```" in cleaned:
         blocks = re.findall(r"```(?:diff)?\s*\n(.*?)```", cleaned, flags=re.DOTALL)
@@ -173,20 +294,31 @@ def _call_llm_for_diff(
     redacted_snippet: str,
     file_path: str,
     function_name: Optional[str],
+    related_code: str = "",
 ) -> Optional[str]:
-    """Optionally call OpenAI or Gemini to produce a unified diff only, limited to the located function."""
+    """Call OpenAI or Gemini to produce a minimal unified diff strictly limited to the located function."""
     openai_key = os.getenv("OPENAI_API_KEY")
     gemini_key = os.getenv("GEMINI_API_KEY")
     if not openai_key and not gemini_key:
         return None
 
     fn_constraint = f"the function `{function_name}`" if function_name else "the located function"
+    related_section = (
+        f"\n\nRelated repository code (read-only context — DO NOT edit these files):\n{related_code[:3000]}"
+        if related_code
+        else ""
+    )
     prompt = (
-        f"You are an automated code patch generator. Fix the issue strictly inside {fn_constraint} in `{file_path}`.\n"
-        "Output ONLY a valid unified diff (starting with `--- a/...` and `+++ b/...`).\n"
-        "Do NOT modify any code outside the located function. Do NOT include any explanation or prose.\n\n"
+        f"You are an automated minimal code patch generator.\n"
+        f"Fix the bug strictly inside {fn_constraint} in `{file_path}`.\n"
+        "Rules:\n"
+        "1. Output ONLY a valid unified diff starting with `--- a/...` and `+++ b/...`.\n"
+        "2. Do NOT modify any code outside the located function.\n"
+        "3. Keep the change minimal and preserve existing business rules and return types.\n"
+        "4. Do NOT include any explanation or prose.\n\n"
         f"Problem statement:\n{redacted_problem}\n\n"
-        f"Code snippet:\n{redacted_snippet[:3500]}"
+        f"Target file snippet (`{file_path}`):\n{redacted_snippet[:3500]}"
+        f"{related_section}"
     )
 
     try:
@@ -230,20 +362,61 @@ def generate_patch(
     function_name: Optional[str] = None,
     error_line: Optional[int] = None,
     full_file_content: Optional[str] = None,
+    related_code: str = "",
 ) -> Dict[str, Any]:
-    """Generate a unified diff strictly limited to the located function, plus patched file content."""
+    """Generate a minimal unified diff strictly limited to the located function, plus patched file content."""
     safe_problem = redact_text(problem_statement or "")
     raw_snippet = _strip_line_numbers(redact_text(code_snippet or ""))
     source = redact_text(full_file_content) if full_file_content else raw_snippet
+    safe_related = redact_text(related_code or "")
 
     source_lines = source.splitlines()
-    patched_lines = list(source_lines)
     located_fn = function_name
+    allowed_span: Optional[Tuple[int, int]] = None
 
     if file_path.endswith(".py") and source.strip():
         span = _find_python_function_span(source, function_name=function_name, error_line=error_line)
         if span:
             located_fn, start_ln, end_ln = span
+            allowed_span = (start_ln, end_ln)
+
+    # 1. Try LLM unified diff first and ACTUALLY APPLY it to `source` (verifying span + valid syntax)
+    llm_diff = _call_llm_for_diff(safe_problem, source or raw_snippet, file_path, located_fn, safe_related)
+    if llm_diff and source:
+        applied = apply_unified_diff(source, llm_diff, allowed_span=allowed_span)
+        if applied is not None:
+            syntax_ok = True
+            if file_path.endswith(".py"):
+                try:
+                    ast.parse(applied)
+                except SyntaxError:
+                    syntax_ok = False
+            if syntax_ok:
+                clean_diff = "\n".join(
+                    difflib.unified_diff(
+                        source_lines,
+                        applied.splitlines(),
+                        fromfile=f"a/{file_path}",
+                        tofile=f"b/{file_path}",
+                        lineterm="",
+                        n=3,
+                    )
+                )
+                if clean_diff.strip():
+                    return {
+                        "file_path": file_path,
+                        "function_name": located_fn,
+                        "unified_diff": clean_diff,
+                        "diff": clean_diff,
+                        "new_content": applied,
+                        "explanation": f"LLM-generated minimal patch scoped to `{located_fn or file_path}`.",
+                    }
+
+    # 2. Deterministic minimal patch fallback (handles simple & medium-level bugs inside located function)
+    patched_lines = list(source_lines)
+    if file_path.endswith(".py") and source.strip():
+        if allowed_span:
+            start_ln, end_ln = allowed_span
             func_slice = source_lines[start_ln - 1 : end_ln]
             rel_err = (error_line - start_ln) if (error_line is not None and start_ln <= error_line <= end_ln) else None
             new_func_slice = _patch_function_lines_python(func_slice, safe_problem, rel_error_idx=rel_err)
@@ -255,12 +428,8 @@ def generate_patch(
     else:
         patched_lines = [f"# WAR ROOM fix for {file_path}: {safe_problem[:100]}"]
 
-    # Try LLM unified diff first if configured; otherwise use deterministic function-scoped diff
-    llm_diff = _call_llm_for_diff(safe_problem, raw_snippet, file_path, located_fn)
-    if llm_diff:
-        unified_diff = llm_diff
-    else:
-        diff_iter = difflib.unified_diff(
+    unified_diff = "\n".join(
+        difflib.unified_diff(
             source_lines,
             patched_lines,
             fromfile=f"a/{file_path}",
@@ -268,8 +437,7 @@ def generate_patch(
             lineterm="",
             n=3,
         )
-        unified_diff = "\n".join(diff_iter)
-
+    )
     new_content = "\n".join(patched_lines) + ("\n" if source.endswith("\n") else "")
     return {
         "file_path": file_path,
@@ -292,6 +460,7 @@ def generate_unified_diff(
     function_name: Optional[str] = None,
     error_line: Optional[int] = None,
     full_file_content: Optional[str] = None,
+    related_code: str = "",
 ) -> str:
     """Output a unified diff string ONLY, limited to the located function."""
     result = generate_patch(
@@ -301,5 +470,6 @@ def generate_unified_diff(
         function_name=function_name,
         error_line=error_line,
         full_file_content=full_file_content,
+        related_code=related_code,
     )
     return result["unified_diff"]

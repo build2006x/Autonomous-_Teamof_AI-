@@ -56,11 +56,13 @@ def init_db() -> None:
                 app_url TEXT,
                 url_verified INTEGER DEFAULT 0,
                 monitoring_active INTEGER DEFAULT 0,
-                monitor_interval_seconds INTEGER DEFAULT 300,
+                monitor_interval_seconds INTEGER DEFAULT 60,
                 last_check_at TEXT,
                 last_status_code INTEGER,
                 last_latency_ms INTEGER,
                 health_status TEXT DEFAULT 'unknown',
+                last_sentry_issue_id TEXT,
+                recovery_branch TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
@@ -162,6 +164,11 @@ def init_db() -> None:
             conn.execute(
                 "ALTER TABLE incidents ADD COLUMN confidence REAL NOT NULL DEFAULT 0.0"
             )
+        proj_cols = {row["name"] for row in conn.execute("PRAGMA table_info(projects)").fetchall()}
+        if "last_sentry_issue_id" not in proj_cols:
+            conn.execute("ALTER TABLE projects ADD COLUMN last_sentry_issue_id TEXT")
+        if "recovery_branch" not in proj_cols:
+            conn.execute("ALTER TABLE projects ADD COLUMN recovery_branch TEXT")
 
 
 def log_agent_event(project_id: int, stage: str, level: str, message: str) -> None:

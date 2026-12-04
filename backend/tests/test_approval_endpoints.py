@@ -89,21 +89,23 @@ def test_approve_starts_github_step_and_opens_pr(monkeypatch):
             ap = client.post(f"/api/incidents/{inc_id}/approve", headers=headers)
             assert ap.status_code == 200, ap.text
             body = ap.json()
-            assert captured["new_branch"] == f"fix/incident-{inc_id}"
+            assert captured["new_branch"] == "war-room/recovery-devmode"
             assert captured["token"] == fake_gh_token
             assert "## Issue Summary" in captured["pr_body"]
             assert "## Changes Made" in captured["pr_body"]
             assert "## Test Results" in captured["pr_body"]
             assert body["pr"]["pr_number"] == 42
             assert body["incident"]["status"] == "pr_opened"
-            assert body["incident"]["pr_branch"] == f"fix/incident-{inc_id}"
+            assert body["incident"]["pr_branch"] == "war-room/recovery-devmode"
             assert body["incident"]["pr_url"] == "https://github.com/build2006x/DevMode/pull/42"
 
-            # Verify PR URL is saved in the SQLite incidents table
+            # Verify PR URL & persistent recovery branch are saved in SQLite
             with get_db() as conn:
                 row = conn.execute("SELECT pr_url, pr_branch FROM incidents WHERE id = ?", (inc_id,)).fetchone()
+                proj = conn.execute("SELECT recovery_branch FROM projects LIMIT 1").fetchone()
             assert row["pr_url"] == "https://github.com/build2006x/DevMode/pull/42"
-            assert row["pr_branch"] == f"fix/incident-{inc_id}"
+            assert row["pr_branch"] == "war-room/recovery-devmode"
+            assert proj["recovery_branch"] == "war-room/recovery-devmode"
     finally:
         if DB_PATH.exists():
             DB_PATH.unlink()

@@ -278,6 +278,12 @@ export const api = {
       body: JSON.stringify({ sentry_api_key, sentry_org, sentry_project }),
     }),
 
+  selectSentryProject: (sentry_org: string, sentry_project: string) =>
+    request<{ project: ProjectConfig }>('/api/sentry/select-project', {
+      method: 'POST',
+      body: JSON.stringify({ sentry_org, sentry_project }),
+    }),
+
   verifyAppUrl: (app_url: string) =>
     request<{
       verification: {

@@ -40,7 +40,7 @@ from agents.locator import (  # noqa: E402
     locate_in_files,
 )
 from agents.tester import run_agent4_tester  # noqa: E402
-from agents.understander import understand_stack_trace  # noqa: E402
+from agents.understander import build_related_code_context, understand_stack_trace  # noqa: E402
 from redact import redact_payload  # noqa: E402
 from app.database import (  # noqa: E402
     compute_patch_fingerprint,
@@ -140,11 +140,16 @@ def understand_node(state: WarRoomState) -> Dict[str, Any]:
     if not redacted_stack_trace:
         redacted_stack_trace = health_check.get("error_message") or ""
 
+    related_code = build_related_code_context(
+        repo_files=repo_files,
+        hint_file_path=sentry_data.get("file_path"),
+    )
     understood = understand_stack_trace(
         redacted_stack_trace=redacted_stack_trace,
         error_title=sentry_data.get("error_title") or diagnosis["title"],
         app_url=app_url,
         status_code=health_check.get("status_code"),
+        code_context=related_code,
     )
     problem_statement = understood["problem_statement"]
     confidence = float(understood["confidence"])
@@ -366,6 +371,10 @@ def generate_node(state: WarRoomState) -> Dict[str, Any]:
     if retry_count > 0 and last_test_error:
         problem_statement = f"{problem_statement}\nPrevious test failure (retry {retry_count}): {last_test_error}"
 
+    related_code = build_related_code_context(
+        repo_files=state["incident"].get("repo_files") or [],
+        hint_file_path=file_path,
+    )
     patch = generate_patch(
         problem_statement=problem_statement,
         code_snippet=code_snippet,
@@ -373,6 +382,7 @@ def generate_node(state: WarRoomState) -> Dict[str, Any]:
         function_name=function_name,
         error_line=location.get("line_number"),
         full_file_content=matched_file.get("content") or None,
+        related_code=related_code,
     )
     attempt = retry_count + 1
     patch_id = save_patch(
@@ -420,7 +430,12 @@ def test_node(state: WarRoomState) -> Dict[str, Any]:
             except Exception:
                 repo_path = None
 
-        test_result = run_agent4_tester(patch=patch, repo_path=Path(repo_path) if repo_path else None)
+        problem_stmt = (state.get("problem") or {}).get("problem_statement") or ""
+        test_result = run_agent4_tester(
+            patch=patch,
+            repo_path=Path(repo_path) if repo_path else None,
+            problem_statement=problem_stmt,
+        )
     finally:
         if temp_clone and temp_clone.exists():
             shutil.rmtree(temp_clone, ignore_errors=True)

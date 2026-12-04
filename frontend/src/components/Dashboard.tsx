@@ -333,7 +333,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
               </span>
             </div>
             <div className="card-subtitle mono">
-              interval={project.monitor_interval_seconds || 300}s
+              interval={project.monitor_interval_seconds || 60}s
             </div>
           </div>
 
@@ -479,7 +479,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                         {project.monitoring_active ? 'RUNNING' : 'IDLE'}
                       </div>
                       <div className="metric-meta mono">
-                        checks={metrics.total_checks} · every {Math.round((project.monitor_interval_seconds || 300) / 60)}m
+                        checks={metrics.total_checks} · every {Math.round((project.monitor_interval_seconds || 60) / 60)}m
                       </div>
                     </div>
 

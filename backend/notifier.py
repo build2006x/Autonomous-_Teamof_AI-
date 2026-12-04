@@ -10,7 +10,10 @@ Triggered on:
   - `pr_opened`   (developer approved fix and GitHub PR was opened)
 """
 
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
 import os
+import smtplib
 import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -21,17 +24,22 @@ if BACKEND_ROOT not in sys.path:
     sys.path.insert(0, BACKEND_ROOT)
 
 from redact import redact_text  # noqa: E402
+from app.auth import create_approval_token  # noqa: E402
 from app.database import get_db, log_agent_event  # noqa: E402
 
 SENDGRID_API_URL = "https://api.sendgrid.com/v3/mail/send"
+GMAIL_SMTP_HOST = "smtp.gmail.com"
+GMAIL_SMTP_PORT = 465
 
 
 def _load_env_var(name: str) -> Optional[str]:
     val = os.getenv(name)
     if val:
         return val.strip()
-    env_path = Path(__file__).resolve().parent / ".env"
-    if env_path.is_file():
+    backend_dir = Path(__file__).resolve().parent
+    for env_path in (backend_dir / ".env", backend_dir.parent / ".env"):
+        if not env_path.is_file():
+            continue
         for raw_line in env_path.read_text(encoding="utf-8").splitlines():
             line = raw_line.strip()
             if not line or line.startswith("#") or "=" not in line:
@@ -66,6 +74,25 @@ def _resolve_recipient_email(project_id: int, override_email: Optional[str] = No
     return None
 
 
+def _resolve_project_owner(project_id: int) -> Optional[Dict[str, Any]]:
+    try:
+        with get_db() as conn:
+            row = conn.execute(
+                """
+                SELECT u.id, u.email
+                FROM projects p
+                JOIN users u ON u.id = p.user_id
+                WHERE p.id = ?
+                """,
+                (project_id,),
+            ).fetchone()
+        if row:
+            return {"id": int(row["id"]), "email": str(row["email"])}
+    except Exception:
+        pass
+    return None
+
+
 def _build_email_content(
     incident_id: int,
     event_type: str,
@@ -73,6 +100,8 @@ def _build_email_content(
     summary: str,
     pr_url: Optional[str],
     severity: str,
+    approve_url: Optional[str] = None,
+    reject_url: Optional[str] = None,
 ) -> Dict[str, str]:
     safe_title = redact_text(title or f"Incident #{incident_id}")
     safe_summary = redact_text(summary or "No summary available.")
@@ -87,6 +116,21 @@ def _build_email_content(
     subject = f"[WAR ROOM][{severity}] INC-{incident_id}: {label}"
 
     pr_line = f"Pull Request: {pr_url}" if pr_url else "Pull Request: Not opened yet"
+    approval_plain = ""
+    approval_html = ""
+    if approve_url and reject_url:
+        approval_plain = (
+            f"\nDeveloper Approval (one-click):\n"
+            f"  Approve & Push to Recovery Branch / PR: {approve_url}\n"
+            f"  Reject (push nothing): {reject_url}\n"
+        )
+        approval_html = (
+            f'<div style="margin-top:16px;">'
+            f'<a href="{approve_url}" style="display:inline-block;padding:10px 16px;background:#238636;color:#ffffff;text-decoration:none;border-radius:4px;font-weight:600;margin-right:10px;">Approve &amp; Push Fix</a>'
+            f'<a href="{reject_url}" style="display:inline-block;padding:10px 16px;background:#da3633;color:#ffffff;text-decoration:none;border-radius:4px;font-weight:600;">Reject</a>'
+            f"</div>"
+        )
+
     plain_body = (
         f"WAR ROOM Notification — {label}\n"
         f"{'=' * 56}\n\n"
@@ -94,14 +138,60 @@ def _build_email_content(
         f"Title: {safe_title}\n\n"
         f"Summary:\n{safe_summary}\n\n"
         f"{pr_line}\n"
+        f"{approval_plain}"
     )
-    return {"subject": subject, "plain_body": plain_body}
+    html_body = (
+        f'<div style="font-family:monospace,sans-serif;background:#0d1117;color:#e6edf3;padding:20px;border:1px solid #30363d;">'
+        f'<h2 style="margin:0 0 8px;">WAR ROOM — {label}</h2>'
+        f'<p style="color:#8b949e;margin:0 0 12px;">INC-{incident_id} · {severity}</p>'
+        f'<p style="font-weight:600;">{safe_title}</p>'
+        f'<p style="line-height:1.5;">{safe_summary}</p>'
+        f'<p>{pr_line}</p>'
+        f"{approval_html}"
+        f"</div>"
+    )
+    return {"subject": subject, "plain_body": plain_body, "html_body": html_body}
+
+
+def send_gmail_email(
+    to_email: str,
+    subject: str,
+    plain_body: str,
+    html_body: Optional[str] = None,
+    gmail_user: Optional[str] = None,
+    gmail_app_password: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Send an email via free Google Gmail SMTP using a Gmail App Password."""
+    sender = gmail_user or _load_env_var("GMAIL_USER")
+    app_pass = (gmail_app_password or _load_env_var("GMAIL_APP_PASSWORD") or "").replace(" ", "")
+
+    if not sender or not app_pass:
+        return {"sent": False, "provider": "gmail", "reason": "GMAIL_USER or GMAIL_APP_PASSWORD not configured"}
+    if not to_email:
+        return {"sent": False, "provider": "gmail", "reason": "No recipient email configured"}
+
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = subject
+    msg["From"] = f"WAR ROOM <{sender}>"
+    msg["To"] = to_email
+    msg.attach(MIMEText(plain_body, "plain", "utf-8"))
+    if html_body:
+        msg.attach(MIMEText(html_body, "html", "utf-8"))
+
+    try:
+        with smtplib.SMTP_SSL(GMAIL_SMTP_HOST, GMAIL_SMTP_PORT, timeout=15) as server:
+            server.login(sender, app_pass)
+            server.sendmail(sender, [to_email], msg.as_string())
+        return {"sent": True, "provider": "gmail", "to": to_email}
+    except Exception as exc:
+        return {"sent": False, "provider": "gmail", "reason": f"Gmail SMTP error: {exc}"}
 
 
 def send_sendgrid_email(
     to_email: str,
     subject: str,
     plain_body: str,
+    html_body: Optional[str] = None,
     api_key: Optional[str] = None,
     from_email: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -114,10 +204,14 @@ def send_sendgrid_email(
     if not to_email:
         return {"sent": False, "reason": "No recipient email configured"}
 
+    content_blocks = [{"type": "text/plain", "value": plain_body}]
+    if html_body:
+        content_blocks.append({"type": "text/html", "value": html_body})
+
     payload = {
         "personalizations": [{"to": [{"email": to_email}], "subject": subject}],
         "from": {"email": sender, "name": "WAR ROOM"},
-        "content": [{"type": "text/plain", "value": plain_body}],
+        "content": content_blocks,
     }
     try:
         resp = httpx.post(
@@ -152,6 +246,17 @@ def notify_incident(
 ) -> Dict[str, Any]:
     """Send SendGrid notification (when configured) and push a live update to the dashboard feed."""
     recipient = _resolve_recipient_email(project_id, to_email)
+    owner = _resolve_project_owner(project_id)
+
+    approve_url: Optional[str] = None
+    reject_url: Optional[str] = None
+    if event_type == "pass" and owner:
+        public_base = (_load_env_var("WAR_ROOM_PUBLIC_URL") or "http://localhost:8000").rstrip("/")
+        approve_tok = create_approval_token(incident_id=incident_id, user_id=owner["id"], action="approve")
+        reject_tok = create_approval_token(incident_id=incident_id, user_id=owner["id"], action="reject")
+        approve_url = f"{public_base}/api/incidents/{incident_id}/email-decision?token={approve_tok}"
+        reject_url = f"{public_base}/api/incidents/{incident_id}/email-decision?token={reject_tok}"
+
     email_data = _build_email_content(
         incident_id=incident_id,
         event_type=event_type,
@@ -159,18 +264,33 @@ def notify_incident(
         summary=summary,
         pr_url=pr_url,
         severity=severity,
+        approve_url=approve_url,
+        reject_url=reject_url,
     )
 
-    email_result = send_sendgrid_email(
-        to_email=recipient or "",
-        subject=email_data["subject"],
-        plain_body=email_data["plain_body"],
-    )
+    # Primary: free Google Gmail SMTP (GMAIL_USER + GMAIL_APP_PASSWORD); fallback: SendGrid if configured
+    if _load_env_var("GMAIL_USER") and _load_env_var("GMAIL_APP_PASSWORD"):
+        email_result = send_gmail_email(
+            to_email=recipient or "",
+            subject=email_data["subject"],
+            plain_body=email_data["plain_body"],
+            html_body=email_data.get("html_body"),
+        )
+    elif _load_env_var("SENDGRID_API_KEY"):
+        email_result = send_sendgrid_email(
+            to_email=recipient or "",
+            subject=email_data["subject"],
+            plain_body=email_data["plain_body"],
+            html_body=email_data.get("html_body"),
+        )
+    else:
+        email_result = {"sent": False, "reason": "GMAIL_USER / GMAIL_APP_PASSWORD not configured"}
 
     feed_level = "error" if event_type == "escalation" else "ok"
     pr_suffix = f" | PR: {pr_url}" if pr_url else ""
+    provider = email_result.get("provider", "email")
     email_suffix = (
-        f" | SendGrid email sent to {recipient}"
+        f" | {provider} email sent to {recipient}"
         if email_result.get("sent")
         else f" | email skipped ({email_result.get('reason')})"
     )

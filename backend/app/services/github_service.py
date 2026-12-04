@@ -200,33 +200,42 @@ async def create_fix_branch_and_pr(
     pr_title: str,
     pr_body: str,
 ) -> Dict[str, Any]:
-    """Create a new branch, commit the approved patch, and open a Pull Request."""
+    """Ensure the persistent recovery branch exists, commit the approved patch, and open or update the PR."""
+    if new_branch == base_branch:
+        raise ValueError("Refusing to push directly to the base/main branch.")
+
     async with httpx.AsyncClient(timeout=20.0) as client:
         hdrs = _headers(token)
 
-        # 1. Get base branch SHA
-        ref_resp = await client.get(
-            f"{GITHUB_API_BASE}/repos/{repo_full_name}/git/ref/heads/{base_branch}",
+        # 1. Check if the persistent recovery branch already exists; create it once if not
+        existing_ref = await client.get(
+            f"{GITHUB_API_BASE}/repos/{repo_full_name}/git/ref/heads/{new_branch}",
             headers=hdrs,
         )
-        if ref_resp.status_code != 200:
-            raise ValueError(
-                f"Could not find base branch '{base_branch}' ({ref_resp.status_code}): {ref_resp.text[:200]}"
+        branch_created = False
+        if existing_ref.status_code != 200:
+            ref_resp = await client.get(
+                f"{GITHUB_API_BASE}/repos/{repo_full_name}/git/ref/heads/{base_branch}",
+                headers=hdrs,
             )
-        base_sha = ref_resp.json()["object"]["sha"]
+            if ref_resp.status_code != 200:
+                raise ValueError(
+                    f"Could not find base branch '{base_branch}' ({ref_resp.status_code}): {ref_resp.text[:200]}"
+                )
+            base_sha = ref_resp.json()["object"]["sha"]
 
-        # 2. Create new branch
-        create_ref_resp = await client.post(
-            f"{GITHUB_API_BASE}/repos/{repo_full_name}/git/refs",
-            headers=hdrs,
-            json={"ref": f"refs/heads/{new_branch}", "sha": base_sha},
-        )
-        if create_ref_resp.status_code not in (200, 201):
-            raise ValueError(
-                f"Failed to create branch '{new_branch}' ({create_ref_resp.status_code}): {create_ref_resp.text[:200]}"
+            create_ref_resp = await client.post(
+                f"{GITHUB_API_BASE}/repos/{repo_full_name}/git/refs",
+                headers=hdrs,
+                json={"ref": f"refs/heads/{new_branch}", "sha": base_sha},
             )
+            if create_ref_resp.status_code not in (200, 201):
+                raise ValueError(
+                    f"Failed to create branch '{new_branch}' ({create_ref_resp.status_code}): {create_ref_resp.text[:200]}"
+                )
+            branch_created = True
 
-        # 3. Check if file exists on new branch to obtain its SHA
+        # 2. Check if file exists on the recovery branch to obtain its latest SHA
         existing_sha: Optional[str] = None
         file_resp = await client.get(
             f"{GITHUB_API_BASE}/repos/{repo_full_name}/contents/{file_path}",
@@ -236,7 +245,7 @@ async def create_fix_branch_and_pr(
         if file_resp.status_code == 200:
             existing_sha = file_resp.json().get("sha")
 
-        # 4. Commit patch to the new branch
+        # 3. Commit approved patch to the persistent recovery branch (never directly to main)
         encoded = base64.b64encode(new_content.encode("utf-8")).decode("ascii")
         put_payload: Dict[str, Any] = {
             "message": commit_message,
@@ -256,7 +265,39 @@ async def create_fix_branch_and_pr(
                 f"Failed to commit patch to '{file_path}' ({commit_resp.status_code}): {commit_resp.text[:200]}"
             )
 
-        # 5. Open Pull Request for developer review
+        # 4. Check if an open Pull Request already exists for this recovery branch; update it or open a new one
+        owner = repo_full_name.split("/", 1)[0]
+        existing_prs_resp = await client.get(
+            f"{GITHUB_API_BASE}/repos/{repo_full_name}/pulls",
+            headers=hdrs,
+            params={"head": f"{owner}:{new_branch}", "base": base_branch, "state": "open"},
+        )
+        existing_prs = existing_prs_resp.json() if existing_prs_resp.status_code == 200 else []
+
+        if isinstance(existing_prs, list) and len(existing_prs) > 0:
+            open_pr = existing_prs[0]
+            pr_number = open_pr["number"]
+            prev_body = open_pr.get("body") or ""
+            updated_body = f"{prev_body}\n\n---\n\n{pr_body}".strip() if prev_body else pr_body
+            patch_resp = await client.patch(
+                f"{GITHUB_API_BASE}/repos/{repo_full_name}/pulls/{pr_number}",
+                headers=hdrs,
+                json={"title": pr_title, "body": updated_body},
+            )
+            if patch_resp.status_code not in (200, 201):
+                raise ValueError(
+                    f"Committed to '{new_branch}', but failed to update PR #{pr_number} ({patch_resp.status_code})"
+                )
+            pr_data = patch_resp.json()
+            return {
+                "branch": new_branch,
+                "branch_created": branch_created,
+                "pr_updated": True,
+                "pr_number": pr_data.get("number", pr_number),
+                "pr_url": pr_data.get("html_url", open_pr.get("html_url")),
+                "state": pr_data.get("state", "open"),
+            }
+
         pr_resp = await client.post(
             f"{GITHUB_API_BASE}/repos/{repo_full_name}/pulls",
             headers=hdrs,
@@ -275,6 +316,8 @@ async def create_fix_branch_and_pr(
         pr_data = pr_resp.json()
         return {
             "branch": new_branch,
+            "branch_created": branch_created,
+            "pr_updated": False,
             "pr_number": pr_data.get("number"),
             "pr_url": pr_data.get("html_url"),
             "state": pr_data.get("state", "open"),

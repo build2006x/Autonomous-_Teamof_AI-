@@ -1,22 +1,24 @@
 """
 Understander Agent for WAR ROOM.
 
-Input: redacted stack trace string.
+Input: redacted stack trace + optional related source code (function body & imported modules).
 Output (JSON):
   {
     "problem_statement": "<one-paragraph problem statement>",
     "confidence": <float between 0.0 and 1.0>
   }
 
-Always passes input through redact.py before any optional LLM call.
+Always passes all inputs (stack trace AND code context) through redact.py
+before any LLM call so sensitive data is never sent to external models.
 """
 
+import ast
 import json
 import os
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 import httpx
 
 BACKEND_ROOT = str(Path(__file__).resolve().parent.parent)
@@ -46,16 +48,89 @@ def _one_paragraph(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").strip())
 
 
-def _call_llm_if_configured(redacted_trace: str) -> Optional[Dict[str, Any]]:
-    """Optionally invoke an LLM (OpenAI or Gemini) if API key is set in env."""
+def build_related_code_context(
+    repo_files: List[Dict[str, Any]],
+    hint_file_path: Optional[str] = None,
+    max_chars: int = 5000,
+) -> str:
+    """Assemble redacted source code of the failing file and related imported modules."""
+    if not repo_files:
+        return ""
+
+    ordered: List[Dict[str, Any]] = []
+    if hint_file_path:
+        clean_hint = hint_file_path.lstrip("./")
+        for rf in repo_files:
+            p = rf.get("path", "")
+            if p == clean_hint or p.endswith(f"/{clean_hint}") or p.endswith(clean_hint):
+                ordered.append(rf)
+        for rf in repo_files:
+            if rf not in ordered:
+                ordered.append(rf)
+    else:
+        ordered = list(repo_files)
+
+    chunks: List[str] = []
+    used = 0
+    for rf in ordered[:4]:
+        path = rf.get("path", "unknown")
+        content = redact_text(rf.get("content") or rf.get("snippet") or "")
+        if not content:
+            continue
+        piece = f"--- {path} ---\n{content[:1800]}\n"
+        if used + len(piece) > max_chars:
+            piece = piece[: max(0, max_chars - used)]
+        if piece:
+            chunks.append(piece)
+            used += len(piece)
+        if used >= max_chars:
+            break
+    return "\n".join(chunks)
+
+
+def _summarize_code_behavior(code_context: str, func_name: Optional[str]) -> Optional[str]:
+    """Infer what a function (even with a messy/obfuscated name) actually does from its AST/body."""
+    if not code_context:
+        return None
+    behaviors: List[str] = []
+    if "/" in code_context and "//" not in code_context:
+        behaviors.append("performs numeric division")
+    if re.search(r"\[['\"][^'\"]+['\"]\]", code_context):
+        behaviors.append("accesses dictionary keys directly")
+    if re.search(r"\b(?:int|float|Decimal)\s*\(", code_context):
+        behaviors.append("parses numeric inputs")
+    if re.search(r"\b(?:None|Optional)\b|\.\w+\(", code_context):
+        behaviors.append("invokes attributes/methods on runtime objects")
+    if re.search(r"\b(?:for|while)\b|\[\d+\]|\[-1\]", code_context):
+        behaviors.append("iterates or indexes collections")
+
+    if not behaviors:
+        return None
+    label = f"`{func_name}()`" if func_name else "the failing code"
+    return f"Inspecting the implementation of {label} and related code shows it {', '.join(behaviors[:3])}"
+
+
+def _call_llm_if_configured(redacted_trace: str, redacted_code: str = "") -> Optional[Dict[str, Any]]:
+    """Optionally invoke an LLM (OpenAI or Gemini) with both redacted stack trace AND related code."""
     openai_key = os.getenv("OPENAI_API_KEY")
     gemini_key = os.getenv("GEMINI_API_KEY")
+    if not openai_key and not gemini_key:
+        return None
+
+    code_section = (
+        f"\n\nRelated repository code (redacted):\n{redacted_code[:4500]}"
+        if redacted_code
+        else ""
+    )
     prompt = (
-        "You are a senior reliability engineer analyzing a redacted stack trace.\n"
+        "You are a senior reliability engineer performing root-cause analysis.\n"
+        "Even if function or variable names are messy, abbreviated, or obfuscated, infer their real "
+        "business intent from the surrounding code and related files.\n"
         "Return ONLY valid JSON with exactly two keys:\n"
-        '  "problem_statement": a single concise paragraph explaining what failed and why,\n'
+        '  "problem_statement": a single concise paragraph explaining the root cause, what the failing code actually does, and why it crashed,\n'
         '  "confidence": a float between 0.0 and 1.0.\n\n'
-        f"Redacted stack trace:\n{redacted_trace[:4000]}"
+        f"Redacted stack trace:\n{redacted_trace[:3500]}"
+        f"{code_section}"
     )
 
     try:
@@ -109,8 +184,9 @@ def _heuristic_understand(
     error_title: Optional[str] = None,
     app_url: Optional[str] = None,
     status_code: Optional[int] = None,
+    redacted_code: str = "",
 ) -> Dict[str, Any]:
-    """Deterministic stack-trace parser producing a one-paragraph problem statement and confidence [0, 1]."""
+    """Deterministic stack-trace + code-body analyzer producing a one-paragraph problem statement and confidence [0, 1]."""
     lines = [ln.strip() for ln in (redacted_trace or "").splitlines() if ln.strip()]
 
     exc_type: Optional[str] = None
@@ -132,7 +208,6 @@ def _heuristic_understand(
         if exc_m:
             exc_type, exc_msg = exc_m.group(1), exc_m.group(2)
 
-    # Confidence scoring in [0.0, 1.0] based on telemetry completeness
     confidence = 0.35
     if lines:
         confidence += 0.15
@@ -141,13 +216,17 @@ def _heuristic_understand(
     elif error_title:
         confidence += 0.15
     if file_path and line_no:
-        confidence += 0.2
+        confidence += 0.18
     elif file_path:
         confidence += 0.1
+    if redacted_code:
+        confidence += 0.05
 
     confidence = _clamp_confidence(confidence)
 
-    # Compose a crisp one-paragraph problem statement
+    behavior_note = _summarize_code_behavior(redacted_code, func_name)
+    behavior_sentence = f" {behavior_note}." if behavior_note else ""
+
     target_desc = f"on {app_url}" if app_url else "in the deployed application"
     http_desc = f" returning HTTP {status_code}" if status_code else ""
 
@@ -155,20 +234,18 @@ def _heuristic_understand(
         loc_desc = f"`{file_path}` line {line_no}" + (f" in `{func_name}`" if func_name else "")
         statement = (
             f"An unhandled `{exc_type}` ({exc_msg}) occurred {target_desc}{http_desc}, "
-            f"originating at {loc_desc}. The stack trace indicates a runtime failure in this code path "
-            f"that requires input validation or defensive error handling to restore service stability."
+            f"originating at {loc_desc}.{behavior_sentence} Defensive input validation or safe error "
+            f"handling inside this function is required to restore service stability."
         )
     elif exc_type:
         statement = (
-            f"An unhandled `{exc_type}` ({exc_msg}) occurred {target_desc}{http_desc}. "
-            f"Although no exact source line frame was present in the stack trace, the exception message "
-            f"points to a runtime failure that interrupted request execution."
+            f"An unhandled `{exc_type}` ({exc_msg}) occurred {target_desc}{http_desc}.{behavior_sentence} "
+            f"The exception message points to a runtime failure that interrupted request execution."
         )
     elif error_title:
         statement = (
-            f"Monitoring detected `{error_title}` {target_desc}{http_desc}. "
-            f"Full stack trace frames were not available, so further inspection of the service logs "
-            f"and recent deployments is recommended to confirm the exact failing line."
+            f"Monitoring detected `{error_title}` {target_desc}{http_desc}.{behavior_sentence} "
+            f"Inspect the affected handler and related code to confirm the exact failing line."
         )
     else:
         statement = (
@@ -187,13 +264,14 @@ def understand_stack_trace(
     error_title: Optional[str] = None,
     app_url: Optional[str] = None,
     status_code: Optional[int] = None,
+    code_context: str = "",
 ) -> Dict[str, Any]:
-    """Analyze a redacted stack trace and return {'problem_statement': str, 'confidence': float}."""
-    # Always enforce redaction defensively before any LLM or parser call
+    """Analyze a redacted stack trace + related code and return {'problem_statement': str, 'confidence': float}."""
     safe_trace = redact_text(redacted_stack_trace or "")
     safe_title = redact_text(error_title) if error_title else None
+    safe_code = redact_text(code_context or "")
 
-    llm_result = _call_llm_if_configured(safe_trace)
+    llm_result = _call_llm_if_configured(safe_trace, safe_code)
     if llm_result:
         return llm_result
 
@@ -202,6 +280,7 @@ def understand_stack_trace(
         error_title=safe_title,
         app_url=app_url,
         status_code=status_code,
+        redacted_code=safe_code,
     )
 
 
@@ -210,6 +289,7 @@ def understand_stack_trace_json(
     error_title: Optional[str] = None,
     app_url: Optional[str] = None,
     status_code: Optional[int] = None,
+    code_context: str = "",
 ) -> str:
     """Return the understander output serialized as a JSON string."""
     result = understand_stack_trace(
@@ -217,6 +297,7 @@ def understand_stack_trace_json(
         error_title=error_title,
         app_url=app_url,
         status_code=status_code,
+        code_context=code_context,
     )
     return json.dumps(result)
 

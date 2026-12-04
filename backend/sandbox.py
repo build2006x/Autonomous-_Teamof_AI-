@@ -44,12 +44,91 @@ def is_docker_available() -> bool:
         return False
 
 
+def _build_regression_test_source(
+    file_path: Optional[str],
+    function_name: Optional[str],
+    problem_statement: str = "",
+) -> Optional[str]:
+    """Generate an ephemeral pytest regression & business-rule smoke test inside the sandbox only."""
+    if not file_path or not file_path.endswith(".py"):
+        return None
+    lower = (problem_statement or "").lower()
+    mod_path = file_path.lstrip("./")
+    fn = function_name or ""
+
+    lines = [
+        "import importlib.util, inspect, pathlib",
+        "",
+        f"TARGET = pathlib.Path({mod_path!r})",
+        "",
+        "def _load_target():",
+        "    assert TARGET.exists(), f'Patched file missing: {TARGET}'",
+        "    spec = importlib.util.spec_from_file_location('war_room_target', TARGET)",
+        "    mod = importlib.util.module_from_spec(spec)",
+        "    spec.loader.exec_module(mod)",
+        "    return mod",
+        "",
+        "def test_war_room_patched_module_imports_cleanly():",
+        "    mod = _load_target()",
+        "    assert mod is not None",
+    ]
+
+    if fn:
+        lines.extend(
+            [
+                "",
+                f"def test_war_room_regression_{fn}():",
+                "    mod = _load_target()",
+                f"    fn = getattr(mod, {fn!r}, None)",
+                "    if fn is None:",
+                "        return",
+                "    sig = inspect.signature(fn)",
+                "    params = [p for p in sig.parameters.values() if p.default is inspect.Parameter.empty and p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)]",
+            ]
+        )
+        if "zerodivisionerror" in lower or "division by zero" in lower:
+            lines.extend(
+                [
+                    "    if len(params) == 2:",
+                    "        assert fn(10, 2) == 5",
+                    "        res = fn(10, 0)",
+                    "        assert res is not None",
+                ]
+            )
+        elif "keyerror" in lower:
+            lines.extend(
+                [
+                    "    if len(params) == 1:",
+                    "        fn({})",
+                ]
+            )
+        elif "indexerror" in lower or "out of range" in lower:
+            lines.extend(
+                [
+                    "    if len(params) == 1:",
+                    "        fn([])",
+                ]
+            )
+        elif "attributeerror" in lower or "nonetype" in lower:
+            lines.extend(
+                [
+                    "    if len(params) == 1:",
+                    "        fn(None)",
+                ]
+            )
+        else:
+            lines.append("    assert callable(fn)")
+
+    return "\n".join(lines) + "\n"
+
+
 def parse_pytest_output(
     stdout: str,
     stderr: str,
     exit_code: int,
     git_apply_ok: bool = True,
     execution_mode: str = "docker",
+    require_tests: bool = True,
 ) -> Dict[str, Any]:
     """Parse pytest output into pass/fail status, counts, and exact failing test names."""
     combined = f"{stdout}\n{stderr}".strip()
@@ -66,16 +145,18 @@ def parse_pytest_output(
     tests_errors = int(error_m.group(1)) if error_m else 0
     tests_run = tests_passed + tests_failed + tests_errors
 
-    # Pytest exit code 0 = all passed; exit code 5 = no tests collected
     if not git_apply_ok:
         is_pass = False
         regression_check = "git apply failed in sandbox"
-    elif exit_code == 0:
+    elif exit_code == 0 and (tests_passed > 0 or not require_tests):
         is_pass = True
-        regression_check = f"All {tests_passed} test(s) passed" if tests_passed else "Patch applied cleanly (0 failures)"
-    elif exit_code == 5 and tests_failed == 0 and tests_errors == 0:
+        regression_check = f"All {tests_passed} test(s) passed (existing + regression checks)"
+    elif exit_code == 5 and not require_tests and tests_failed == 0 and tests_errors == 0:
         is_pass = True
         regression_check = "Patch applied cleanly (no pytest tests found in repo)"
+    elif exit_code == 5 and require_tests:
+        is_pass = False
+        regression_check = "No tests were collected/executed in sandbox (regression check failed)"
     else:
         is_pass = False
         if failing_tests:
@@ -99,7 +180,11 @@ def parse_pytest_output(
     }
 
 
-def _stage_repo_copy(repo_path: Path, unified_diff: str) -> tuple[Path, Path, Path]:
+def _stage_repo_copy(
+    repo_path: Path,
+    unified_diff: str,
+    regression_test_code: Optional[str] = None,
+) -> tuple[Path, Path, Path]:
     """Copy repo into a fresh temporary directory so the live repo is NEVER touched."""
     staging_root = Path(tempfile.mkdtemp(prefix="war_room_sandbox_stage_"))
     staged_repo = staging_root / "repo"
@@ -109,6 +194,8 @@ def _stage_repo_copy(repo_path: Path, unified_diff: str) -> tuple[Path, Path, Pa
         symlinks=True,
         ignore=shutil.ignore_patterns("venv", ".venv", "node_modules", "__pycache__", ".pytest_cache"),
     )
+    if regression_test_code:
+        (staged_repo / "test_war_room_regression.py").write_text(regression_test_code, encoding="utf-8")
     patch_file = staging_root / "patch.diff"
     patch_file.write_text(unified_diff or "", encoding="utf-8")
     return staging_root, staged_repo, patch_file
@@ -119,9 +206,12 @@ def run_in_docker_sandbox(
     unified_diff: str,
     docker_image: str = DEFAULT_DOCKER_IMAGE,
     timeout_seconds: int = 120,
+    regression_test_code: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Copy repo into a fresh Docker container (no network, no host bind mount), run git apply + pytest."""
-    staging_root, staged_repo, patch_file = _stage_repo_copy(Path(repo_path), unified_diff)
+    staging_root, staged_repo, patch_file = _stage_repo_copy(
+        Path(repo_path), unified_diff, regression_test_code=regression_test_code
+    )
     container_id: Optional[str] = None
     try:
         # 1. Create a fresh isolated container with no network access
@@ -192,9 +282,12 @@ def run_isolated_temp_sandbox(
     repo_path: Path,
     unified_diff: str,
     timeout_seconds: int = 60,
+    regression_test_code: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run git apply + pytest in an isolated temp copy (never touching the live repo)."""
-    staging_root, staged_repo, patch_file = _stage_repo_copy(Path(repo_path), unified_diff)
+    staging_root, staged_repo, patch_file = _stage_repo_copy(
+        Path(repo_path), unified_diff, regression_test_code=regression_test_code
+    )
     try:
         if unified_diff and unified_diff.strip():
             apply_proc = subprocess.run(
@@ -236,18 +329,24 @@ def run_sandbox_tests(
     unified_diff: str,
     docker_image: str = DEFAULT_DOCKER_IMAGE,
     allow_local_fallback: bool = True,
+    file_path: Optional[str] = None,
+    function_name: Optional[str] = None,
+    problem_statement: str = "",
 ) -> Dict[str, Any]:
-    """Run patch verification in a fresh Docker container (or isolated temp copy if Docker is unavailable)."""
+    """Run patch verification + regression checks in a fresh Docker container (or isolated temp copy)."""
+    reg_test = _build_regression_test_source(file_path, function_name, problem_statement)
     if is_docker_available():
         return run_in_docker_sandbox(
             repo_path=Path(repo_path),
             unified_diff=unified_diff,
             docker_image=docker_image,
+            regression_test_code=reg_test,
         )
     if allow_local_fallback:
         return run_isolated_temp_sandbox(
             repo_path=Path(repo_path),
             unified_diff=unified_diff,
+            regression_test_code=reg_test,
         )
     return {
         "status": "fail",

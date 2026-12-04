@@ -86,6 +86,36 @@ def decode_access_token(token: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+def create_approval_token(incident_id: int, user_id: int, action: str, expiry_seconds: int = 86400) -> str:
+    """Create a signed HMAC-SHA256 token for one-click email Approve/Reject links."""
+    header = {"alg": "HS256", "typ": "JWT"}
+    payload = {
+        "purpose": "email_approval",
+        "incident_id": int(incident_id),
+        "user_id": int(user_id),
+        "action": action,
+        "iat": int(time.time()),
+        "exp": int(time.time()) + expiry_seconds,
+    }
+    header_b64 = _b64url_encode(json.dumps(header, separators=(",", ":")).encode())
+    payload_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode())
+    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    signature = hmac.new(
+        JWT_SECRET.encode("utf-8"), signing_input, hashlib.sha256
+    ).digest()
+    return f"{header_b64}.{payload_b64}.{_b64url_encode(signature)}"
+
+
+def verify_approval_token(token: str) -> Optional[Dict[str, Any]]:
+    """Verify a signed email approval token."""
+    payload = decode_access_token(token)
+    if not payload or payload.get("purpose") != "email_approval":
+        return None
+    if payload.get("action") not in ("approve", "reject"):
+        return None
+    return payload
+
+
 def get_current_user(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
 ) -> Dict[str, Any]:

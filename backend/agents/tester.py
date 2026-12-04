@@ -41,11 +41,18 @@ def evaluate_sandbox_result(raw_result: Dict[str, Any]) -> Dict[str, Any]:
 def run_agent4_tester(
     patch: Dict[str, Any],
     repo_path: Optional[Path] = None,
+    problem_statement: str = "",
 ) -> Dict[str, Any]:
-    """Run sandbox testing (Docker container when repo_path is available) and return Agent 4 verdict."""
+    """Run sandbox testing (Docker container + regression test when repo_path is available) and return Agent 4 verdict."""
     unified_diff = patch.get("unified_diff") or patch.get("diff") or ""
     if repo_path and Path(repo_path).exists():
-        raw = sandbox.run_sandbox_tests(repo_path=Path(repo_path), unified_diff=unified_diff)
+        raw = sandbox.run_sandbox_tests(
+            repo_path=Path(repo_path),
+            unified_diff=unified_diff,
+            file_path=patch.get("file_path"),
+            function_name=patch.get("function_name"),
+            problem_statement=problem_statement,
+        )
         return evaluate_sandbox_result(raw)
 
     # Fallback isolated syntax/compile check when only in-memory snippet is available
