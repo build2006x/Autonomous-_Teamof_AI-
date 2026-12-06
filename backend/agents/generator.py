@@ -173,7 +173,7 @@ def _patch_function_lines_python(
                 return i
         return None
 
-    # 1. ZeroDivisionError — guard denominator == 0
+    # 1. ZeroDivisionError — guard denominator == 0 (handles both variable `/ b` and literal `/ 0`)
     if "zerodivisionerror" in lower_prob or "division by zero" in lower_prob:
         target_idx = _pick_target(lambda ln: "/" in ln and "//" not in ln)
         if target_idx is not None:
@@ -183,6 +183,14 @@ def _patch_function_lines_python(
             if div_match:
                 denom = div_match.group(1)
                 patched.insert(target_idx, f"{indent}if {denom} == 0:\n{indent}    return 0")
+                return "\n".join(patched).splitlines()
+            if re.search(r"/\s*0(?:\.0+)?\b", line_text):
+                patched[target_idx] = (
+                    f"{indent}try:\n"
+                    f"    {line_text}\n"
+                    f"{indent}except ZeroDivisionError:\n"
+                    f"{indent}    return {{'error': 'Division by zero handled safely'}}"
+                )
                 return "\n".join(patched).splitlines()
 
     # 2. KeyError — replace direct dict indexing with safe .get()
@@ -421,8 +429,20 @@ def generate_patch(
             rel_err = (error_line - start_ln) if (error_line is not None and start_ln <= error_line <= end_ln) else None
             new_func_slice = _patch_function_lines_python(func_slice, safe_problem, rel_error_idx=rel_err)
             patched_lines = source_lines[: start_ln - 1] + new_func_slice + source_lines[end_ln:]
+        elif error_line is not None and 1 <= error_line <= len(source_lines):
+            # Never wrap top-level imports; only guard the specific failing line
+            idx = error_line - 1
+            ln = patched_lines[idx]
+            indent = " " * (len(ln) - len(ln.lstrip(" ")))
+            patched_lines[idx] = (
+                f"{indent}try:\n"
+                f"    {ln}\n"
+                f"{indent}except Exception:\n"
+                f"{indent}    pass"
+            )
+            patched_lines = "\n".join(patched_lines).splitlines()
         else:
-            patched_lines = _patch_function_lines_python(source_lines, safe_problem)
+            patched_lines = [f"# WAR ROOM remediation note: {safe_problem[:100]}"] + source_lines
     elif source_lines:
         patched_lines = _patch_function_lines_generic(source_lines, safe_problem)
     else:

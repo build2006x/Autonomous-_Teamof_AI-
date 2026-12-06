@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
+import time
 from typing import Any, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
@@ -46,6 +48,8 @@ from .schemas import (
     GitHubConnectRequest,
     GitHubSelectRepoRequest,
     LoginRequest,
+    PasswordChangeWithOtpRequest,
+    ProfileUpdateRequest,
     SentryValidateRequest,
     SignupRequest,
     SimulateIncidentRequest,
@@ -236,6 +240,99 @@ async def me(current_user: Dict[str, Any] = Depends(get_current_user)) -> Dict[s
     return {"user": current_user, "project": _serialize_project(project)}
 
 
+@app.put("/api/auth/profile")
+async def update_profile(
+    payload: ProfileUpdateRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    new_name = payload.name.strip()
+    with get_db() as conn:
+        conn.execute("UPDATE users SET name = ? WHERE id = ?", (new_name, current_user["id"]))
+        user = conn.execute(
+            "SELECT id, name, email, created_at FROM users WHERE id = ?", (current_user["id"],)
+        ).fetchone()
+    return {"user": dict(user)}
+
+
+@app.post("/api/auth/request-password-otp")
+async def request_password_otp(
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Generate a 6-digit OTP (10-min expiry) and email it to the owner for password change consent."""
+    otp_code = str(secrets.randbelow(900000) + 100000)
+    otp_hash = hashlib.sha256(otp_code.encode("utf-8")).hexdigest()
+    expires_at = int(time.time()) + 600  # 10 minutes
+
+    with get_db() as conn:
+        conn.execute("UPDATE password_otps SET used = 1 WHERE user_id = ? AND used = 0", (current_user["id"],))
+        conn.execute(
+            "INSERT INTO password_otps (user_id, otp_hash, expires_at, used, created_at) VALUES (?, ?, ?, 0, ?)",
+            (current_user["id"], otp_hash, expires_at, utc_now_iso()),
+        )
+
+    import notifier
+
+    subject = "[WAR ROOM] Password Change OTP Verification"
+    plain_body = (
+        f"Hello {current_user['name']},\n\n"
+        f"Your 6-digit OTP to change your WAR ROOM password is: {otp_code}\n\n"
+        f"This code expires in 10 minutes. If you did not request this, ignore this email."
+    )
+    html_body = (
+        f"<div style='font-family:monospace;background:#0d1117;color:#e6edf3;padding:20px;border:1px solid #30363d;'>"
+        f"<h3>WAR ROOM — Password Change Verification</h3>"
+        f"<p>Your 6-digit OTP code:</p>"
+        f"<div style='font-size:28px;font-weight:700;letter-spacing:6px;padding:12px 16px;background:#161b22;display:inline-block;border:1px solid #30363d;'>{otp_code}</div>"
+        f"<p style='color:#8b949e;margin-top:14px;'>Expires in 10 minutes.</p>"
+        f"</div>"
+    )
+    if notifier._load_env_var("GMAIL_USER") and notifier._load_env_var("GMAIL_APP_PASSWORD"):
+        email_res = notifier.send_gmail_email(current_user["email"], subject, plain_body, html_body)
+    elif notifier._load_env_var("SENDGRID_API_KEY"):
+        email_res = notifier.send_sendgrid_email(current_user["email"], subject, plain_body, html_body)
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="Email service not configured. Add GMAIL_USER and GMAIL_APP_PASSWORD to .env to send OTP emails.",
+        )
+
+    if not email_res.get("sent"):
+        raise HTTPException(status_code=502, detail=f"Failed to send OTP email: {email_res.get('reason')}")
+
+    return {"sent": True, "to": current_user["email"], "expires_in_seconds": 600}
+
+
+@app.post("/api/auth/change-password")
+async def change_password_with_otp(
+    payload: PasswordChangeWithOtpRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Verify the 6-digit email OTP and update the owner's password."""
+    otp_hash = hashlib.sha256(payload.otp.strip().encode("utf-8")).hexdigest()
+    now_ts = int(time.time())
+
+    with get_db() as conn:
+        row = conn.execute(
+            """
+            SELECT id, otp_hash, expires_at
+            FROM password_otps
+            WHERE user_id = ? AND used = 0
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (current_user["id"],),
+        ).fetchone()
+        if not row or row["expires_at"] < now_ts or not hmac.compare_digest(row["otp_hash"], otp_hash):
+            raise HTTPException(status_code=400, detail="Invalid or expired OTP code.")
+        conn.execute("UPDATE password_otps SET used = 1 WHERE id = ?", (row["id"],))
+        conn.execute(
+            "UPDATE users SET password_hash = ? WHERE id = ?",
+            (hash_password(payload.new_password), current_user["id"]),
+        )
+
+    return {"updated": True, "message": "Password updated successfully."}
+
+
 # ---------------------------------------------------------------------------
 # Step 2: GitHub Connection & Repository Code Access
 # ---------------------------------------------------------------------------
@@ -416,6 +513,23 @@ async def configure_sentry(
     }
 
 
+@app.get("/api/sentry/projects")
+async def list_saved_sentry_projects(
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """List Sentry projects using the already-saved Sentry API key (no need to re-enter token)."""
+    with get_db() as conn:
+        project = ensure_project_for_user(conn, current_user["id"])
+    token = project["sentry_api_key"] or sentry_service.get_sentry_auth_token()
+    if not token:
+        return {"sentry_projects": []}
+    try:
+        validation = await sentry_service.validate_sentry_api_key(token)
+        return {"sentry_projects": validation.get("projects") or []}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
 @app.post("/api/sentry/select-project")
 async def select_sentry_project(
     payload: Dict[str, str],
@@ -536,12 +650,16 @@ async def get_dashboard(
             """
             SELECT id, created_at, level, stage, message
             FROM agent_events
-            WHERE project_id = ?
+            WHERE project_id = ? AND archived = 0
             ORDER BY id DESC
             LIMIT 60
             """,
             (project["id"],),
         ).fetchall()
+        archived_count = conn.execute(
+            "SELECT COUNT(*) FROM agent_events WHERE project_id = ? AND archived = 1",
+            (project["id"],),
+        ).fetchone()[0]
         stats_row = conn.execute(
             """
             SELECT
@@ -569,7 +687,43 @@ async def get_dashboard(
         "health_checks": [dict(c) for c in checks],
         "incidents": [_serialize_incident(i) for i in incidents],
         "agent_events": [dict(e) for e in reversed(events)],
+        "archived_events_count": archived_count,
     }
+
+
+@app.post("/api/agent/events/clear")
+async def clear_and_archive_agent_events(
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Move all current live agent feed logs into the archive area."""
+    with get_db() as conn:
+        project = ensure_project_for_user(conn, current_user["id"])
+        cur = conn.execute(
+            "UPDATE agent_events SET archived = 1 WHERE project_id = ? AND archived = 0",
+            (project["id"],),
+        )
+        archived_now = cur.rowcount
+    return {"archived_count": archived_now}
+
+
+@app.get("/api/agent/events/archived")
+async def get_archived_agent_events(
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Return past cleared agent logs stored in the archive."""
+    with get_db() as conn:
+        project = ensure_project_for_user(conn, current_user["id"])
+        rows = conn.execute(
+            """
+            SELECT id, created_at, level, stage, message
+            FROM agent_events
+            WHERE project_id = ? AND archived = 1
+            ORDER BY id DESC
+            LIMIT 250
+            """,
+            (project["id"],),
+        ).fetchall()
+    return {"archived_events": [dict(r) for r in rows]}
 
 
 @app.post("/api/monitor/start")

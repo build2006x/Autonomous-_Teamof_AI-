@@ -233,13 +233,20 @@ class MonitorManager:
                         project_slug=effective_proj,
                     )
                     issue_id = str(sentry_data.get("issue_id") or "")
+                    event_id = str(sentry_data.get("event_id") or "")
+                    last_seen = str(sentry_data.get("last_seen") or "")
+                    sentry_marker = (
+                        f"{issue_id}:{event_id}"
+                        if event_id
+                        else (f"{issue_id}:{last_seen}" if last_seen else issue_id)
+                    )
                     last_seen_id = str(project_dict.get("last_sentry_issue_id") or "")
-                    if sentry_data.get("fetched") and issue_id and issue_id != last_seen_id:
+                    if sentry_data.get("fetched") and issue_id and sentry_marker != last_seen_id:
                         health_status = "degraded"
                         with get_db() as conn:
                             conn.execute(
                                 "UPDATE projects SET last_sentry_issue_id = ?, health_status = ?, updated_at = ? WHERE id = ?",
-                                (issue_id, health_status, utc_now_iso(), project_id),
+                                (sentry_marker, health_status, utc_now_iso(), project_id),
                             )
                         loc_str = (
                             f"{sentry_data.get('file_path')}:{sentry_data.get('line_number')}"

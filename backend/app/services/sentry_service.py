@@ -171,6 +171,24 @@ async def fetch_latest_unresolved_issue(
             }
 
         issues_raw = issues_resp.json()
+        # If the selected project has no unresolved issues, auto-check other accessible projects in the same org
+        if not issues_raw:
+            all_proj_resp = await client.get(f"{SENTRY_API_BASE}/projects/", headers=hdrs)
+            if all_proj_resp.status_code == 200:
+                for p in all_proj_resp.json():
+                    p_org = (p.get("organization") or {}).get("slug")
+                    p_slug = p.get("slug")
+                    if p_org == org and p_slug and p_slug != proj:
+                        alt_resp = await client.get(
+                            f"{SENTRY_API_BASE}/projects/{p_org}/{p_slug}/issues/",
+                            headers=hdrs,
+                            params={"query": "is:unresolved", "sort": "date", "limit": 1},
+                        )
+                        if alt_resp.status_code == 200 and alt_resp.json():
+                            issues_raw = alt_resp.json()
+                            proj = p_slug
+                            break
+
         if not issues_raw:
             return {
                 "fetched": True,
@@ -189,6 +207,7 @@ async def fetch_latest_unresolved_issue(
         issue = issues_raw[0]
         issue_id = issue.get("id")
         error_title = issue.get("title") or "Unhandled Sentry Error"
+        event_id: Optional[str] = None
         exceptions: List[Dict[str, Any]] = []
         breadcrumbs: List[Dict[str, Any]] = []
         tags: Dict[str, Any] = {}
@@ -202,6 +221,7 @@ async def fetch_latest_unresolved_issue(
             )
             if ev_resp.status_code == 200:
                 ev = ev_resp.json()
+                event_id = str(ev.get("eventID") or ev.get("id") or "") or None
                 for tag in ev.get("tags", []):
                     if isinstance(tag, dict) and tag.get("key"):
                         tags[tag["key"]] = tag.get("value")
@@ -284,6 +304,8 @@ async def fetch_latest_unresolved_issue(
             "file_path": loc["file_path"],
             "line_number": loc["line_number"],
             "issue_id": issue_id,
+            "event_id": event_id,
+            "last_seen": issue.get("lastSeen"),
             "short_id": issue.get("shortId"),
             "permalink": issue.get("permalink"),
             "issues": [issue_summary],

@@ -20,7 +20,7 @@ if BACKEND_ROOT not in sys.path:
 
 from redact import redact_text  # noqa: E402
 
-DEFAULT_DOCKER_IMAGE = os.getenv("WAR_ROOM_SANDBOX_IMAGE", "python:3.12-slim")
+DEFAULT_DOCKER_IMAGE = os.getenv("WAR_ROOM_SANDBOX_IMAGE", "war-room-sandbox")
 
 _FAILED_NODE_RE = re.compile(r"^FAILED\s+([^\s]+)", re.MULTILINE)
 _PASSED_COUNT_RE = re.compile(r"(\d+)\s+passed")
@@ -336,12 +336,18 @@ def run_sandbox_tests(
     """Run patch verification + regression checks in a fresh Docker container (or isolated temp copy)."""
     reg_test = _build_regression_test_source(file_path, function_name, problem_statement)
     if is_docker_available():
-        return run_in_docker_sandbox(
-            repo_path=Path(repo_path),
-            unified_diff=unified_diff,
-            docker_image=docker_image,
-            regression_test_code=reg_test,
-        )
+        try:
+            docker_res = run_in_docker_sandbox(
+                repo_path=Path(repo_path),
+                unified_diff=unified_diff,
+                docker_image=docker_image,
+                regression_test_code=reg_test,
+            )
+            if docker_res.get("exit_code") != 127 or not allow_local_fallback:
+                return docker_res
+        except Exception:
+            if not allow_local_fallback:
+                raise
     if allow_local_fallback:
         return run_isolated_temp_sandbox(
             repo_path=Path(repo_path),

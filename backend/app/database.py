@@ -17,9 +17,15 @@ def utc_now_iso() -> str:
 
 @contextmanager
 def get_db() -> Iterator[sqlite3.Connection]:
-    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
+    conn = sqlite3.connect(str(DB_PATH), timeout=15.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA temp_store = MEMORY;")
+    conn.execute("PRAGMA busy_timeout = 10000;")
+    try:
+        conn.execute("PRAGMA journal_mode = WAL;")
+    except sqlite3.OperationalError:
+        pass
     try:
         yield conn
         conn.commit()
@@ -117,6 +123,7 @@ def init_db() -> None:
                 level TEXT NOT NULL DEFAULT 'info',
                 stage TEXT NOT NULL DEFAULT 'system',
                 message TEXT NOT NULL,
+                archived INTEGER NOT NULL DEFAULT 0,
                 FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
             );
 
@@ -152,6 +159,16 @@ def init_db() -> None:
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS password_otps (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                otp_hash TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                used INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
             """
         )
         # Safe migrations for existing databases
@@ -169,18 +186,38 @@ def init_db() -> None:
             conn.execute("ALTER TABLE projects ADD COLUMN last_sentry_issue_id TEXT")
         if "recovery_branch" not in proj_cols:
             conn.execute("ALTER TABLE projects ADD COLUMN recovery_branch TEXT")
+        ev_cols = {row["name"] for row in conn.execute("PRAGMA table_info(agent_events)").fetchall()}
+        if "archived" not in ev_cols:
+            conn.execute("ALTER TABLE agent_events ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
 
 
 def log_agent_event(project_id: int, stage: str, level: str, message: str) -> None:
-    """Persist a real timestamped agent step for the live terminal feed."""
-    with get_db() as conn:
-        conn.execute(
-            """
-            INSERT INTO agent_events (project_id, created_at, level, stage, message)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (project_id, utc_now_iso(), level, stage, message),
-        )
+    """Persist a real timestamped agent step for the live terminal feed (fail-safe + auto-pruned)."""
+    try:
+        with get_db() as conn:
+            conn.execute(
+                """
+                INSERT INTO agent_events (project_id, created_at, level, stage, message)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (project_id, utc_now_iso(), level, stage, message),
+            )
+            conn.execute(
+                """
+                DELETE FROM agent_events
+                WHERE project_id = ?
+                  AND id NOT IN (
+                      SELECT id FROM agent_events
+                      WHERE project_id = ?
+                      ORDER BY id DESC
+                      LIMIT 500
+                  )
+                """,
+                (project_id, project_id),
+            )
+    except sqlite3.OperationalError:
+        # Never crash monitoring or API responses if SQLite hits a transient write error
+        return
 
 
 def save_patch(

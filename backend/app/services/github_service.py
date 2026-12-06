@@ -181,7 +181,7 @@ async def collect_relevant_code(
                 {
                     "path": file_data["path"],
                     "sha": file_data["sha"],
-                    "content": file_data["content"][:8000],
+                    "content": file_data["content"][:100000],
                 }
             )
         except Exception:
