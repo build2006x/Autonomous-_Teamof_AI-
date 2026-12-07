@@ -3,6 +3,7 @@ import {
   Activity,
   AlertCircle,
   AlertTriangle,
+  Archive,
   Code2,
   FileCode2,
   Flame,
@@ -20,8 +21,11 @@ import {
   Square,
   Sun,
   Terminal,
+  Trash2,
+  User as UserIcon,
 } from 'lucide-react';
 import {
+  AgentEvent,
   api,
   DashboardPayload,
   IncidentReport,
@@ -37,16 +41,33 @@ interface DashboardProps {
   initialProject: ProjectConfig;
   theme: ThemeMode;
   onToggleTheme: () => void;
+  onUserUpdated: (user: User) => void;
   onOpenSetup: () => void;
   onLogout: () => void;
 }
 
-type NavTab = 'overview' | 'incidents' | 'repository' | 'logs';
+type NavTab = 'overview' | 'incidents' | 'repository' | 'logs' | 'archive' | 'profile';
 
 function formatTermTime(iso: string): string {
   try {
     const d = new Date(iso);
-    return d.toISOString().slice(11, 23);
+    if (Number.isNaN(d.getTime())) return iso;
+    return d.toLocaleTimeString([], {
+      hour12: false,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+  } catch {
+    return iso;
+  }
+}
+
+function formatLocalDateTime(iso: string): string {
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    return d.toLocaleString([], { hour12: false });
   } catch {
     return iso;
   }
@@ -57,6 +78,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   initialProject,
   theme,
   onToggleTheme,
+  onUserUpdated,
   onOpenSetup,
   onLogout,
 }) => {
@@ -67,6 +89,17 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [backendError, setBackendError] = useState<string | null>(null);
   const [selectedIncident, setSelectedIncident] = useState<IncidentReport | null>(null);
   const [focusedIncidentId, setFocusedIncidentId] = useState<number | null>(null);
+  const [incidentFilter, setIncidentFilter] = useState<'active' | 'rejected'>('active');
+  const [archivedEvents, setArchivedEvents] = useState<AgentEvent[]>([]);
+  const [archiveLoading, setArchiveLoading] = useState(false);
+
+  // Profile & Email OTP password change state
+  const [profileName, setProfileName] = useState(user.name);
+  const [otpSent, setOtpSent] = useState(false);
+  const [otpCode, setOtpCode] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [profileMsg, setProfileMsg] = useState<string | null>(null);
+  const [profileErr, setProfileErr] = useState<string | null>(null);
 
   // Repository explorer state
   const [repoFiles, setRepoFiles] = useState<RepoFileEntry[]>([]);
@@ -123,6 +156,24 @@ export const Dashboard: React.FC<DashboardProps> = ({
     }
   }, [tab, repoFiles.length, loadRepoTree, data?.project, initialProject]);
 
+  const loadArchivedEvents = useCallback(async () => {
+    setArchiveLoading(true);
+    try {
+      const res = await api.getArchivedEvents();
+      setArchivedEvents(res.archived_events);
+    } catch (err) {
+      setBackendError(err instanceof Error ? err.message : 'Could not load archived logs');
+    } finally {
+      setArchiveLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (tab === 'archive') {
+      loadArchivedEvents();
+    }
+  }, [tab, loadArchivedEvents]);
+
   const project = data?.project || initialProject;
   const metrics = data?.metrics || {
     total_checks: 0,
@@ -132,11 +183,14 @@ export const Dashboard: React.FC<DashboardProps> = ({
   };
   const healthChecks = data?.health_checks || [];
   const incidents = data?.incidents || [];
+  const activeIncidents = incidents.filter((i) => i.status !== 'rejected' && i.status !== 'dismissed');
+  const rejectedIncidents = incidents.filter((i) => i.status === 'rejected' || i.status === 'dismissed');
   const agentEvents = data?.agent_events || [];
-  const pendingCount = incidents.filter((i) => i.status === 'pending_approval').length;
+  const archivedCount = data?.archived_events_count || 0;
+  const pendingCount = activeIncidents.filter((i) => i.status === 'pending_approval').length;
 
   const focusedIncident =
-    incidents.find((i) => i.id === focusedIncidentId) || incidents[0] || null;
+    activeIncidents.find((i) => i.id === focusedIncidentId) || activeIncidents[0] || null;
 
   const missingConfigs: string[] = [];
   if (!project.github_connected || !project.repo_full_name) {
@@ -221,9 +275,23 @@ export const Dashboard: React.FC<DashboardProps> = ({
     setActionLoading(`reject-${incidentId}`);
     try {
       await api.rejectIncident(incidentId);
+      if (focusedIncidentId === incidentId) setFocusedIncidentId(null);
       await fetchDashboard(true);
     } catch (err) {
       setBackendError(err instanceof Error ? err.message : 'Reject failed');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handleClearLogs = async () => {
+    setBackendError(null);
+    setActionLoading('clear-logs');
+    try {
+      await api.clearAgentEvents();
+      await fetchDashboard(true);
+    } catch (err) {
+      setBackendError(err instanceof Error ? err.message : 'Failed to clear logs');
     } finally {
       setActionLoading(null);
     }
@@ -314,6 +382,29 @@ export const Dashboard: React.FC<DashboardProps> = ({
             </span>
           </button>
 
+          <button
+            className={`nav-item ${tab === 'archive' ? 'active' : ''}`}
+            onClick={() => setTab('archive')}
+          >
+            <span className="nav-item-left">
+              <Archive size={14} /> Archived Logs
+            </span>
+            {archivedCount > 0 && <span className="badge badge-neutral">{archivedCount}</span>}
+          </button>
+
+          <button
+            className={`nav-item ${tab === 'profile' ? 'active' : ''}`}
+            onClick={() => {
+              setTab('profile');
+              setProfileErr(null);
+              setProfileMsg(null);
+            }}
+          >
+            <span className="nav-item-left">
+              <UserIcon size={14} /> Profile &amp; Security
+            </span>
+          </button>
+
           <button className="nav-item" onClick={onOpenSetup}>
             <span className="nav-item-left">
               <Settings size={14} /> Config &amp; Keys
@@ -362,6 +453,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
               {tab === 'incidents' && '/war-room/incidents'}
               {tab === 'repository' && '/war-room/repository'}
               {tab === 'logs' && '/war-room/health-logs'}
+              {tab === 'archive' && '/war-room/archived-logs'}
+              {tab === 'profile' && '/war-room/profile'}
             </span>
             {project.app_url && (
               <span className="badge badge-neutral mono" style={{ maxWidth: 260, overflow: 'hidden', textOverflow: 'ellipsis' }}>
@@ -491,9 +584,9 @@ export const Dashboard: React.FC<DashboardProps> = ({
                           color={pendingCount > 0 ? 'var(--amber)' : 'var(--text-muted)'}
                         />
                       </div>
-                      <div className="metric-value">{incidents.length}</div>
+                      <div className="metric-value">{activeIncidents.length}</div>
                       <div className="metric-meta mono">
-                        pending={pendingCount} · pr_opened={incidents.filter((i) => i.status === 'pr_opened').length}
+                        pending={pendingCount} · pr_opened={activeIncidents.filter((i) => i.status === 'pr_opened').length}
                       </div>
                     </div>
 
@@ -527,9 +620,25 @@ export const Dashboard: React.FC<DashboardProps> = ({
                       <span className="mono" style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
                         <Terminal size={13} /> LIVE AGENT FEED
                       </span>
-                      <span className="card-subtitle mono">
-                        {agentEvents.length} event(s) · polling /api/dashboard (5s)
-                      </span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <span className="card-subtitle mono">
+                          {agentEvents.length} live · {archivedCount} archived
+                        </span>
+                        <button
+                          className="btn btn-sm"
+                          onClick={handleClearLogs}
+                          disabled={actionLoading !== null || agentEvents.length === 0}
+                          title="Move current logs to Archived Logs"
+                        >
+                          <Trash2 size={11} />
+                          {actionLoading === 'clear-logs' ? 'Archiving...' : 'Clear Logs'}
+                        </button>
+                        {archivedCount > 0 && (
+                          <button className="btn btn-sm" onClick={() => setTab('archive')}>
+                            <Archive size={11} /> Archive
+                          </button>
+                        )}
+                      </div>
                     </div>
                     <div className="terminal-feed" ref={feedRef}>
                       {agentEvents.length === 0 ? (
@@ -656,19 +765,19 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   <div className="two-col-grid">
                     <div className="card">
                       <div className="card-header">
-                        <div className="card-title mono">INCIDENT_REPORTS ({incidents.length})</div>
+                        <div className="card-title mono">INCIDENT_REPORTS ({activeIncidents.length})</div>
                         <button className="btn btn-sm" onClick={() => setTab('incidents')}>
                           All
                         </button>
                       </div>
 
-                      {incidents.length === 0 ? (
+                      {activeIncidents.length === 0 ? (
                         <div className="empty-state mono">
-                          No incidents recorded in database.
+                          No active incidents. Rejected incidents are archived under the Incidents tab.
                         </div>
                       ) : (
                         <div className="list-stack">
-                          {incidents.slice(0, 5).map((inc) => (
+                          {activeIncidents.slice(0, 5).map((inc) => (
                             <div
                               key={inc.id}
                               className={`incident-row ${focusedIncident?.id === inc.id ? 'selected' : ''}`}
@@ -764,7 +873,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                             <table className="table mono">
                               <thead>
                                 <tr>
-                                  <th>UTC Time</th>
+                                  <th>Time</th>
                                   <th>Status</th>
                                   <th>Latency</th>
                                 </tr>
@@ -795,15 +904,35 @@ export const Dashboard: React.FC<DashboardProps> = ({
               {tab === 'incidents' && (
                 <div className="card">
                   <div className="card-header">
-                    <div className="card-title mono">ALL_INCIDENTS ({incidents.length})</div>
+                    <div className="card-title mono">
+                      {incidentFilter === 'active'
+                        ? `ACTIVE_INCIDENTS (${activeIncidents.length})`
+                        : `REJECTED_INCIDENTS (${rejectedIncidents.length})`}
+                    </div>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button
+                        className={`btn btn-sm ${incidentFilter === 'active' ? 'btn-primary' : ''}`}
+                        onClick={() => setIncidentFilter('active')}
+                      >
+                        Active ({activeIncidents.length})
+                      </button>
+                      <button
+                        className={`btn btn-sm ${incidentFilter === 'rejected' ? 'btn-primary' : ''}`}
+                        onClick={() => setIncidentFilter('rejected')}
+                      >
+                        Rejected ({rejectedIncidents.length})
+                      </button>
+                    </div>
                   </div>
-                  {incidents.length === 0 ? (
+                  {(incidentFilter === 'active' ? activeIncidents : rejectedIncidents).length === 0 ? (
                     <div className="empty-state mono">
-                      No incidents recorded. Incidents generated from failed health checks will appear here.
+                      {incidentFilter === 'active'
+                        ? 'No active incidents.'
+                        : 'No rejected incidents.'}
                     </div>
                   ) : (
                     <div className="list-stack">
-                      {incidents.map((inc) => (
+                      {(incidentFilter === 'active' ? activeIncidents : rejectedIncidents).map((inc) => (
                         <div
                           key={inc.id}
                           className="incident-row"
@@ -952,7 +1081,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 </div>
               )}
 
-              {/* HEALTH LOGS TAB */}
+              {/* HEby ALTH LOGS TAB */}
               {tab === 'logs' && (
                 <div className="card">
                   <div className="card-header">
@@ -966,7 +1095,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                       <thead>
                         <tr>
                           <th>ID</th>
-                          <th>Timestamp (UTC)</th>
+                          <th>Timestamp (Local)</th>
                           <th>Status</th>
                           <th>Latency</th>
                           <th>Error</th>
@@ -976,7 +1105,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                         {healthChecks.map((hc) => (
                           <tr key={hc.id}>
                             <td>#{hc.id}</td>
-                            <td>{hc.checked_at}</td>
+                            <td>{formatLocalDateTime(hc.checked_at)}</td>
                             <td>
                               <span className={`badge ${hc.is_healthy ? 'badge-healthy' : 'badge-danger'}`}>
                                 {hc.status_code ? `HTTP ${hc.status_code}` : 'UNREACHABLE'}
@@ -989,6 +1118,206 @@ export const Dashboard: React.FC<DashboardProps> = ({
                       </tbody>
                     </table>
                   )}
+                </div>
+              )}
+              {/* ARCHIVED LOGS TAB */}
+              {tab === 'archive' && (
+                <div className="code-panel">
+                  <div className="code-panel-header">
+                    <span className="mono" style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                      <Archive size={13} /> ARCHIVED AGENT LOGS ({archivedEvents.length})
+                    </span>
+                    <button className="btn btn-sm" onClick={loadArchivedEvents} disabled={archiveLoading}>
+                      <RefreshCw size={12} /> Refresh
+                    </button>
+                  </div>
+                  <div className="terminal-feed" style={{ maxHeight: 520 }}>
+                    {archivedEvents.length === 0 ? (
+                      <div className="term-info">
+                        No archived logs yet. Click Clear Logs in the Live Agent Feed to move past logs here.
+                      </div>
+                    ) : (
+                      archivedEvents.map((ev) => (
+                        <div key={ev.id} className="term-line">
+                          <span className="term-ts">[{formatTermTime(ev.created_at)}]</span>
+                          <span className={`term-stage term-${ev.level}`}>[{ev.stage}]</span>
+                          <span className={`term-${ev.level === 'info' ? 'info' : ev.level}`}>
+                            {ev.message}
+                          </span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+              {/* PROFILE & EMAIL OTP SECURITY TAB */}
+              {tab === 'profile' && (
+                <div className="two-col-grid">
+                  <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                    <div className="card-header" style={{ marginBottom: 0 }}>
+                      <div className="card-title mono">OWNER_PROFILE</div>
+                      <span className="badge badge-healthy">VERIFIED</span>
+                    </div>
+
+                    {profileErr && (
+                      <div className="alert alert-error">
+                        <AlertCircle size={14} style={{ flexShrink: 0 }} />
+                        <span>{profileErr}</span>
+                      </div>
+                    )}
+                    {profileMsg && (
+                      <div className="alert alert-success">
+                        <span>{profileMsg}</span>
+                      </div>
+                    )}
+
+                    <div className="field">
+                      <label>Owner Email</label>
+                      <input className="input mono" value={user.email} disabled />
+                    </div>
+
+                    <div className="field">
+                      <label>Display Name</label>
+                      <div style={{ display: 'flex', gap: 8 }}>
+                        <input
+                          className="input"
+                          value={profileName}
+                          onChange={(e) => setProfileName(e.target.value)}
+                        />
+                        <button
+                          className="btn btn-primary btn-sm"
+                          disabled={actionLoading !== null || !profileName.trim()}
+                          onClick={async () => {
+                            setProfileErr(null);
+                            setProfileMsg(null);
+                            setActionLoading('save-profile');
+                            try {
+                              const res = await api.updateProfile(profileName);
+                              onUserUpdated(res.user);
+                              setProfileMsg('Profile name updated.');
+                            } catch (err) {
+                              setProfileErr(err instanceof Error ? err.message : 'Update failed');
+                            } finally {
+                              setActionLoading(null);
+                            }
+                          }}
+                        >
+                          Save
+                        </button>
+                      </div>
+                    </div>
+
+                    <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      <div className="card-title mono">CHANGE_PASSWORD (EMAIL OTP CONSENT)</div>
+                      <div className="card-subtitle">
+                        A 6-digit OTP is emailed to <span className="mono">{user.email}</span> before updating your password.
+                      </div>
+
+                      <div>
+                        <button
+                          className="btn btn-sm"
+                          disabled={actionLoading !== null}
+                          onClick={async () => {
+                            setProfileErr(null);
+                            setProfileMsg(null);
+                            setActionLoading('send-otp');
+                            try {
+                              const res = await api.requestPasswordOtp();
+                              setOtpSent(true);
+                              setProfileMsg(`6-digit OTP sent to ${res.to} (valid for 10 min).`);
+                            } catch (err) {
+                              setProfileErr(err instanceof Error ? err.message : 'Failed to send OTP');
+                            } finally {
+                              setActionLoading(null);
+                            }
+                          }}
+                        >
+                          {actionLoading === 'send-otp' ? 'Sending OTP...' : otpSent ? 'Resend 6-Digit OTP' : 'Send 6-Digit OTP to Email'}
+                        </button>
+                      </div>
+
+                      {otpSent && (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                          <div className="field">
+                            <label>6-Digit OTP Code</label>
+                            <input
+                              className="input mono"
+                              placeholder="123456"
+                              maxLength={6}
+                              value={otpCode}
+                              onChange={(e) => setOtpCode(e.target.value)}
+                            />
+                          </div>
+                          <div className="field">
+                            <label>New Password</label>
+                            <input
+                              className="input"
+                              type="password"
+                              placeholder="At least 6 characters"
+                              value={newPassword}
+                              onChange={(e) => setNewPassword(e.target.value)}
+                            />
+                          </div>
+                          <div>
+                            <button
+                              className="btn btn-emerald btn-sm"
+                              disabled={actionLoading !== null || otpCode.length !== 6 || newPassword.length < 6}
+                              onClick={async () => {
+                                setProfileErr(null);
+                                setProfileMsg(null);
+                                setActionLoading('change-pw');
+                                try {
+                                  const res = await api.changePasswordWithOtp(otpCode, newPassword);
+                                  setProfileMsg(res.message);
+                                  setOtpSent(false);
+                                  setOtpCode('');
+                                  setNewPassword('');
+                                } catch (err) {
+                                  setProfileErr(err instanceof Error ? err.message : 'Password change failed');
+                                } finally {
+                                  setActionLoading(null);
+                                }
+                              }}
+                            >
+                              {actionLoading === 'change-pw' ? 'Updating...' : 'Verify OTP & Update Password'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                    <div className="card-header" style={{ marginBottom: 0 }}>
+                      <div className="card-title mono">SAVED_CREDENTIALS</div>
+                      <button className="btn btn-sm" onClick={onOpenSetup}>
+                        Edit Integrations
+                      </button>
+                    </div>
+                    <div className="card-subtitle">
+                      Credentials are stored once in SQLite and reused automatically across restarts and refreshes.
+                    </div>
+                    <div className="list-stack mono" style={{ fontSize: 12 }}>
+                      <div className="repo-row">
+                        <span>GitHub Repository</span>
+                        <span className={`badge ${project.repo_full_name ? 'badge-healthy' : 'badge-warning'}`}>
+                          {project.repo_full_name || 'NOT SET'}
+                        </span>
+                      </div>
+                      <div className="repo-row">
+                        <span>Sentry Project</span>
+                        <span className={`badge ${project.sentry_verified ? 'badge-healthy' : 'badge-warning'}`}>
+                          {project.sentry_verified ? `${project.sentry_org}/${project.sentry_project}` : 'NOT SET'}
+                        </span>
+                      </div>
+                      <div className="repo-row">
+                        <span>Application URL</span>
+                        <span className={`badge ${project.url_verified ? 'badge-healthy' : 'badge-warning'}`}>
+                          {project.app_url || 'NOT SET'}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
                 </div>
               )}
             </>

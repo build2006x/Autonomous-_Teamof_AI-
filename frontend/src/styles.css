@@ -449,24 +449,24 @@ select {
   border-color: var(--green-border);
 }
 
-/* Compact 1px-border Cards */
+/* Compact 1px-border Cards with clean breathing room */
 .card {
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
-  padding: 14px;
+  padding: 18px;
 }
 
 .card-compact {
-  padding: 11px 13px;
+  padding: 14px 16px;
 }
 
 .card-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  margin-bottom: 10px;
+  gap: 12px;
+  margin-bottom: 14px;
 }
 
 .card-title {
@@ -568,10 +568,10 @@ select {
 }
 
 .content {
-  padding: 16px 18px 32px;
+  padding: 22px 26px 40px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 20px;
   max-width: 1440px;
   width: 100%;
 }
@@ -580,19 +580,19 @@ select {
 .metrics-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
+  gap: 14px;
 }
 
 .two-col-grid {
   display: grid;
   grid-template-columns: 1.1fr 0.9fr;
-  gap: 12px;
+  gap: 18px;
 }
 
 .code-split-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 12px;
+  gap: 18px;
 }
 
 @media (max-width: 1080px) {
@@ -731,14 +731,14 @@ select {
   background: var(--bg-code);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
-  padding: 10px 12px;
+  padding: 12px 14px;
   font-family: var(--font-mono);
   font-size: 11.5px;
   line-height: 1.55;
   overflow-x: auto;
   white-space: pre;
   color: var(--text-primary);
-  max-height: 300px;
+  max-height: 260px;
   overflow-y: auto;
 }
 
@@ -769,13 +769,13 @@ select {
   background: var(--bg-code);
   font-family: var(--font-mono);
   font-size: 11.5px;
-  line-height: 1.6;
-  padding: 10px 12px;
-  max-height: 240px;
+  line-height: 1.65;
+  padding: 12px 14px;
+  max-height: 200px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
 }
 
 .term-line {
@@ -841,16 +841,32 @@ select {
 
 .modal-panel {
   width: 100%;
-  max-width: 880px;
-  max-height: 90vh;
+  max-width: 1020px;
+  max-height: 92vh;
   overflow-y: auto;
   background: var(--bg-surface);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
-  padding: 18px;
+  padding: 20px;
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.modal-section-toggle {
+  cursor: pointer;
+  user-select: none;
+}
+
+.modal-section-toggle:hover {
+  background: var(--bg-subtle);
+}
+
+.resizable-box {
+  resize: vertical;
+  overflow: auto;
+  min-height: 110px;
+  max-height: 60vh;
 }
 
 /* File Browser */

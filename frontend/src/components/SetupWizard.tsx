@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
@@ -58,6 +58,25 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({
 
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+
+  // Auto-load saved Sentry projects when already verified so user doesn't need to re-paste token
+  useEffect(() => {
+    if (project.sentry_verified) {
+      if (project.sentry_org && project.sentry_project) {
+        setSelectedSentry(`${project.sentry_org}/${project.sentry_project}`);
+      }
+      api
+        .getSentryProjects()
+        .then((res) => {
+          if (res.sentry_projects.length > 0) {
+            setSentryProjects(res.sentry_projects);
+          }
+        })
+        .catch(() => {
+          // ignore if Sentry temporarily unreachable
+        });
+    }
+  }, [project.sentry_verified, project.sentry_org, project.sentry_project]);
 
   const handleConnectGitHub = async (e: React.FormEvent) => {
     e.preventDefault();

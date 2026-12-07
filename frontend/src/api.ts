@@ -59,6 +59,7 @@ export interface ProposedPatch {
   attempt?: number;
   file_path?: string;
   function_name?: string;
+  model_used?: string;
   explanation?: string;
   diff?: string;
   unified_diff?: string;
@@ -160,6 +161,7 @@ export interface DashboardPayload {
   health_checks: HealthCheckEntry[];
   incidents: IncidentReport[];
   agent_events: AgentEvent[];
+  archived_events_count?: number;
 }
 
 const TOKEN_KEY = 'war_room_token';
@@ -232,6 +234,33 @@ export const api = {
     }),
 
   me: () => request<{ user: User; project: ProjectConfig }>('/api/auth/me'),
+
+  updateProfile: (name: string) =>
+    request<{ user: User }>('/api/auth/profile', {
+      method: 'PUT',
+      body: JSON.stringify({ name }),
+    }),
+
+  requestPasswordOtp: () =>
+    request<{ sent: boolean; to: string; expires_in_seconds: number }>('/api/auth/request-password-otp', {
+      method: 'POST',
+    }),
+
+  changePasswordWithOtp: (otp: string, new_password: string) =>
+    request<{ updated: boolean; message: string }>('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ otp, new_password }),
+    }),
+
+  getSentryProjects: () =>
+    request<{
+      sentry_projects: Array<{
+        slug: string;
+        name: string;
+        platform: string;
+        organization_slug: string;
+      }>;
+    }>('/api/sentry/projects'),
 
   connectGitHub: (github_token: string) =>
     request<{
@@ -339,4 +368,12 @@ export const api = {
     request<{ incident: IncidentReport }>(`/api/incidents/${incidentId}/dismiss`, {
       method: 'POST',
     }),
+
+  clearAgentEvents: () =>
+    request<{ archived_count: number }>('/api/agent/events/clear', {
+      method: 'POST',
+    }),
+
+  getArchivedEvents: () =>
+    request<{ archived_events: AgentEvent[] }>('/api/agent/events/archived'),
 };
