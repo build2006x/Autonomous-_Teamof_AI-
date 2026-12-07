@@ -14,8 +14,7 @@ BACKEND_ROOT = str(Path(__file__).resolve().parent.parent)
 if BACKEND_ROOT not in sys.path:
     sys.path.insert(0, BACKEND_ROOT)
 
-import incident_analyzer  # noqa: E402
-import sandbox  # noqa: E402
+from pipeline import incident_analyzer, sandbox  # noqa: E402
 
 
 def evaluate_sandbox_result(raw_result: Dict[str, Any]) -> Dict[str, Any]:

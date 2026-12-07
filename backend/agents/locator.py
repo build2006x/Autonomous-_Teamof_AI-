@@ -21,7 +21,7 @@ BACKEND_ROOT = str(Path(__file__).resolve().parent.parent)
 if BACKEND_ROOT not in sys.path:
     sys.path.insert(0, BACKEND_ROOT)
 
-from redact import redact_text  # noqa: E402
+from pipeline.redact import redact_text  # noqa: E402
 
 DEFAULT_GITHUB_REPO = os.getenv("GITHUB_REPO", "build2006x/DevMode")
 CONTEXT_LINES = 20

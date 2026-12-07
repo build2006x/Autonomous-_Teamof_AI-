@@ -13,9 +13,8 @@ BACKEND_ROOT = str(Path(__file__).resolve().parent.parent.parent)
 if BACKEND_ROOT not in sys.path:
     sys.path.insert(0, BACKEND_ROOT)
 
-import incident_analyzer  # noqa: E402
-import orchestrator  # noqa: E402
-from redact import redact_payload  # noqa: E402
+from pipeline import incident_analyzer, orchestrator  # noqa: E402
+from pipeline.redact import redact_payload  # noqa: E402
 from ..database import get_db, log_agent_event, utc_now_iso  # noqa: E402
 from . import github_service, sentry_service  # noqa: E402
 

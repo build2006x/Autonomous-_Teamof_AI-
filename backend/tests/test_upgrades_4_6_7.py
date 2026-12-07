@@ -11,7 +11,7 @@ if BACKEND_DIR not in sys.path:
     sys.path.insert(0, BACKEND_DIR)
 
 from agents import generator, understander
-import sandbox
+from pipeline import sandbox
 
 
 def test_understander_analyzes_messy_function_name_with_related_code():

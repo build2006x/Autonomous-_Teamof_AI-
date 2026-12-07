@@ -11,7 +11,7 @@ BACKEND_DIR = str(Path(__file__).resolve().parent.parent)
 if BACKEND_DIR not in sys.path:
     sys.path.insert(0, BACKEND_DIR)
 
-import sandbox
+from pipeline import sandbox
 from agents.tester import evaluate_sandbox_result, run_agent4_tester
 
 

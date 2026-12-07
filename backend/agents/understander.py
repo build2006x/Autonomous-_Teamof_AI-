@@ -25,7 +25,7 @@ BACKEND_ROOT = str(Path(__file__).resolve().parent.parent)
 if BACKEND_ROOT not in sys.path:
     sys.path.insert(0, BACKEND_ROOT)
 
-from redact import redact_text  # noqa: E402
+from pipeline.redact import redact_text  # noqa: E402
 
 
 _EXC_LINE_RE = re.compile(

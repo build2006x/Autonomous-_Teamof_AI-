@@ -270,7 +270,7 @@ async def request_password_otp(
             (current_user["id"], otp_hash, expires_at, utc_now_iso()),
         )
 
-    import notifier
+    from pipeline import notifier
 
     subject = "[WAR ROOM] Password Change OTP Verification"
     plain_body = (
@@ -1030,7 +1030,7 @@ async def _execute_approve_incident(
                 f"Could not mark Sentry issue #{sentry_issue_id} resolved: {sentry_resolution.get('reason')}",
             )
 
-    import notifier
+    from pipeline import notifier
 
     notifier.notify_incident(
         project_id=project["id"],
@@ -1265,7 +1265,7 @@ async def github_webhook(
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON payload.")
 
-    import notifier
+    from pipeline import notifier
 
     repo_full_name = (payload.get("repository") or {}).get("full_name")
 

@@ -14,11 +14,11 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-BACKEND_ROOT = str(Path(__file__).resolve().parent)
+BACKEND_ROOT = str(Path(__file__).resolve().parent.parent)
 if BACKEND_ROOT not in sys.path:
     sys.path.insert(0, BACKEND_ROOT)
 
-from redact import redact_text  # noqa: E402
+from pipeline.redact import redact_text  # noqa: E402
 
 DEFAULT_DOCKER_IMAGE = os.getenv("WAR_ROOM_SANDBOX_IMAGE", "war-room-sandbox")
 

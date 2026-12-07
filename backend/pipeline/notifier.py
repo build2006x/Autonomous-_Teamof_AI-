@@ -19,11 +19,11 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 import httpx
 
-BACKEND_ROOT = str(Path(__file__).resolve().parent)
+BACKEND_ROOT = str(Path(__file__).resolve().parent.parent)
 if BACKEND_ROOT not in sys.path:
     sys.path.insert(0, BACKEND_ROOT)
 
-from redact import redact_text  # noqa: E402
+from pipeline.redact import redact_text  # noqa: E402
 from app.auth import create_approval_token  # noqa: E402
 from app.database import get_db, log_agent_event  # noqa: E402
 
@@ -36,7 +36,7 @@ def _load_env_var(name: str) -> Optional[str]:
     val = os.getenv(name)
     if val:
         return val.strip()
-    backend_dir = Path(__file__).resolve().parent
+    backend_dir = Path(__file__).resolve().parent.parent
     for env_path in (backend_dir / ".env", backend_dir.parent / ".env"):
         if not env_path.is_file():
             continue

@@ -20,7 +20,7 @@ import sys
 import tempfile
 from typing import Any, Dict, List, Optional
 
-from redact import redact_payload
+from pipeline.redact import redact_payload
 
 
 def prepare_llm_payload(payload: Any) -> Any:

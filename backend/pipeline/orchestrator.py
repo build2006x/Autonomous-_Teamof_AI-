@@ -25,12 +25,11 @@ from typing import Any, Dict, List, Optional, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-BACKEND_ROOT = str(Path(__file__).resolve().parent)
+BACKEND_ROOT = str(Path(__file__).resolve().parent.parent)
 if BACKEND_ROOT not in sys.path:
     sys.path.insert(0, BACKEND_ROOT)
 
-import incident_analyzer  # noqa: E402
-import notifier  # noqa: E402
+from pipeline import incident_analyzer, notifier  # noqa: E402
 from agents.generator import generate_patch  # noqa: E402
 from agents.locator import (  # noqa: E402
     DEFAULT_GITHUB_REPO,
@@ -41,7 +40,7 @@ from agents.locator import (  # noqa: E402
 )
 from agents.tester import run_agent4_tester  # noqa: E402
 from agents.understander import build_related_code_context, understand_stack_trace  # noqa: E402
-from redact import redact_payload  # noqa: E402
+from pipeline.redact import redact_payload  # noqa: E402
 from app.database import (  # noqa: E402
     compute_patch_fingerprint,
     get_db,

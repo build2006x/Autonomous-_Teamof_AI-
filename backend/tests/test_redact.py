@@ -9,8 +9,8 @@ BACKEND_DIR = str(Path(__file__).resolve().parent.parent)
 if BACKEND_DIR not in sys.path:
     sys.path.insert(0, BACKEND_DIR)
 
-import incident_analyzer
-from redact import is_presidio_active, redact_payload, redact_text
+from pipeline import incident_analyzer
+from pipeline.redact import is_presidio_active, redact_payload, redact_text
 
 
 def _b64u(obj: dict) -> str:

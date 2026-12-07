@@ -10,7 +10,7 @@ if BACKEND_DIR not in sys.path:
     sys.path.insert(0, BACKEND_DIR)
 
 from fastapi.testclient import TestClient
-import notifier
+from pipeline import notifier
 from app.main import app
 from app.database import DB_PATH, get_db
 from app.services import github_service

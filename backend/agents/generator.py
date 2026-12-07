@@ -24,7 +24,7 @@ BACKEND_ROOT = str(Path(__file__).resolve().parent.parent)
 if BACKEND_ROOT not in sys.path:
     sys.path.insert(0, BACKEND_ROOT)
 
-from redact import redact_text  # noqa: E402
+from pipeline.redact import redact_text  # noqa: E402
 
 _NUMBERED_LINE_RE = re.compile(r"^\s*\d+\s+(?:>>|  )\s?(.*)$")
 _HUNK_HEADER_RE = re.compile(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@")
@@ -398,7 +398,11 @@ def generate_patch(
             allowed_span = (start_ln, end_ln)
 
     # 1. Try LLM unified diff first and ACTUALLY APPLY it to `source` (verifying span + valid syntax)
-    llm_diff, model_used = _call_llm_for_diff(safe_problem, source or raw_snippet, file_path, located_fn, safe_related)
+    llm_res = _call_llm_for_diff(safe_problem, source or raw_snippet, file_path, located_fn, safe_related)
+    if isinstance(llm_res, tuple):
+        llm_diff, model_used = llm_res
+    else:
+        llm_diff, model_used = llm_res, "gemini"
     if llm_diff and source:
         applied = apply_unified_diff(source, llm_diff, allowed_span=allowed_span)
         if applied is not None:

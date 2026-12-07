@@ -8,7 +8,7 @@ BACKEND_DIR = str(Path(__file__).resolve().parent.parent)
 if BACKEND_DIR not in sys.path:
     sys.path.insert(0, BACKEND_DIR)
 
-import orchestrator
+from pipeline import orchestrator
 from app.database import (
     DB_PATH,
     compute_patch_fingerprint,
