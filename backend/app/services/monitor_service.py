@@ -348,10 +348,18 @@ class MonitorManager:
             )
 
         if sentry_data.get("fetched") and sentry_data.get("issue_id"):
+            s_issue_id = str(sentry_data["issue_id"])
+            s_event_id = str(sentry_data.get("event_id") or "")
+            s_last_seen = str(sentry_data.get("last_seen") or "")
+            s_marker = (
+                f"{s_issue_id}:{s_event_id}"
+                if s_event_id
+                else (f"{s_issue_id}:{s_last_seen}" if s_last_seen else s_issue_id)
+            )
             with get_db() as conn:
                 conn.execute(
                     "UPDATE projects SET last_sentry_issue_id = ? WHERE id = ?",
-                    (str(sentry_data["issue_id"]), project_id),
+                    (s_marker, project_id),
                 )
 
         repo_files = []

@@ -156,24 +156,29 @@ def _call_llm_if_configured(redacted_trace: str, redacted_code: str = "") -> Opt
                     }
 
         if gemini_key:
-            model = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
-            resp = httpx.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                params={"key": gemini_key},
-                json={
-                    "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
-                },
-                timeout=15.0,
-            )
-            if resp.status_code == 200:
-                content = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-                parsed = json.loads(content)
-                if "problem_statement" in parsed and "confidence" in parsed:
-                    return {
-                        "problem_statement": _one_paragraph(str(parsed["problem_statement"])),
-                        "confidence": _clamp_confidence(parsed["confidence"]),
-                    }
+            primary_model = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite-preview")
+            candidate_models = list(dict.fromkeys([primary_model, "gemini-3-flash-preview"]))
+            for model in candidate_models:
+                try:
+                    resp = httpx.post(
+                        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                        params={"key": gemini_key},
+                        json={
+                            "contents": [{"parts": [{"text": prompt}]}],
+                            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
+                        },
+                        timeout=25.0,
+                    )
+                    if resp.status_code == 200:
+                        content = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                        parsed = json.loads(content)
+                        if "problem_statement" in parsed and "confidence" in parsed:
+                            return {
+                                "problem_statement": _one_paragraph(str(parsed["problem_statement"])),
+                                "confidence": _clamp_confidence(parsed["confidence"]),
+                            }
+                except Exception:
+                    continue
     except Exception:
         return None
     return None

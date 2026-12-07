@@ -324,3 +324,32 @@ async def fetch_sentry_error_details(
         org_slug=org_slug or DEFAULT_SENTRY_ORG,
         project_slug=project_slug or DEFAULT_SENTRY_PROJECT,
     )
+
+
+async def resolve_sentry_issue(
+    issue_id: str,
+    api_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Mark a Sentry issue as resolved via Sentry REST API."""
+    token = get_sentry_auth_token(api_key)
+    cleaned_id = str(issue_id or "").split(":", 1)[0].strip()
+    if not token or not cleaned_id:
+        return {"resolved": False, "issue_id": cleaned_id, "reason": "Missing Sentry token or issue_id"}
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.put(
+                f"{SENTRY_API_BASE}/issues/{cleaned_id}/",
+                headers=_headers(token),
+                json={"status": "resolved"},
+            )
+        if resp.status_code == 200:
+            return {"resolved": True, "issue_id": cleaned_id}
+        return {
+            "resolved": False,
+            "issue_id": cleaned_id,
+            "status_code": resp.status_code,
+            "reason": f"Sentry returned HTTP {resp.status_code}: {resp.text[:160]}",
+        }
+    except Exception as exc:
+        return {"resolved": False, "issue_id": cleaned_id, "reason": str(exc)}

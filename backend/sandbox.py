@@ -197,7 +197,10 @@ def _stage_repo_copy(
     if regression_test_code:
         (staged_repo / "test_war_room_regression.py").write_text(regression_test_code, encoding="utf-8")
     patch_file = staging_root / "patch.diff"
-    patch_file.write_text(unified_diff or "", encoding="utf-8")
+    patch_text = unified_diff or ""
+    if patch_text and not patch_text.endswith("\n"):
+        patch_text += "\n"
+    patch_file.write_text(patch_text, encoding="utf-8")
     return staging_root, staged_repo, patch_file
 
 
@@ -259,7 +262,11 @@ def run_in_docker_sandbox(
             timeout=timeout_seconds,
         )
         combined_err = run_proc.stderr or ""
-        git_apply_failed = "patch failed" in combined_err.lower() or "error: patch" in combined_err.lower()
+        git_apply_failed = (
+            "patch failed" in combined_err.lower()
+            or "error: patch" in combined_err.lower()
+            or "corrupt patch" in combined_err.lower()
+        )
         return parse_pytest_output(
             stdout=run_proc.stdout,
             stderr=run_proc.stderr,

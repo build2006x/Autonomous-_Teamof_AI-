@@ -202,6 +202,7 @@ def locate_node(state: WarRoomState) -> Dict[str, Any]:
         hint_line_number = hint_line_number if hint_line_number is not None else top.get("lineNo")
 
     located: Dict[str, Any]
+    effective_gh_token = inc.get("github_token") or get_github_token()
     if repo_files:
         located = locate_in_files(
             problem_statement=problem_statement,
@@ -209,13 +210,14 @@ def locate_node(state: WarRoomState) -> Dict[str, Any]:
             hint_file_path=hint_file_path,
             hint_line_number=hint_line_number,
         )
-    elif get_github_token():
+    elif effective_gh_token:
         try:
             located = locate_error_in_repo(
                 problem_statement=problem_statement,
                 repo=inc.get("repo_full_name") or DEFAULT_GITHUB_REPO,
                 hint_file_path=hint_file_path,
                 hint_line_number=hint_line_number,
+                github_token=effective_gh_token,
             )
         except Exception:
             located = locate_in_files(
@@ -481,7 +483,13 @@ def _format_test_error(test_result: Dict[str, Any], confidence: float) -> str:
 def gate_node(state: WarRoomState) -> Dict[str, Any]:
     """Node 5: Quality gate — require passed tests & confidence >= 0.7; up to 3 retries with test error, else escalate."""
     test_result = state.get("test_result") or {}
-    passed = bool(test_result.get("passed"))
+    patch = state.get("patch") or {}
+    unified_diff_check = (patch.get("unified_diff") or patch.get("diff") or "").strip()
+    is_placeholder_patch = (
+        "+# WAR ROOM fix for " in unified_diff_check
+        or "+# WAR ROOM remediation note:" in unified_diff_check
+    )
+    passed = bool(test_result.get("passed")) and not is_placeholder_patch
     confidence = float(state.get("confidence", 0.0))
     retry_count = int(state.get("retry_count", 0))
     last_test_error = ""

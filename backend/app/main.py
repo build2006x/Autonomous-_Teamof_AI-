@@ -1001,6 +1001,35 @@ async def _execute_approve_incident(
         "ok",
         f"Approved INC-{incident_id} ({approved_via}): committed to {pr_info['branch']} & {pr_verb} PR #{pr_info['pr_number']}",
     )
+
+    # Mark the linked Sentry issue as resolved (non-blocking)
+    sentry_details = serialized_before.get("sentry_error_details") or {}
+    sentry_issue_id = sentry_details.get("issue_id")
+    if not sentry_issue_id:
+        issues_list = sentry_details.get("issues") or []
+        if issues_list and isinstance(issues_list[0], dict):
+            sentry_issue_id = issues_list[0].get("id")
+    sentry_resolution: Optional[Dict[str, Any]] = None
+    if sentry_issue_id:
+        sentry_resolution = await sentry_service.resolve_sentry_issue(
+            issue_id=str(sentry_issue_id),
+            api_key=project.get("sentry_api_key"),
+        )
+        if sentry_resolution.get("resolved"):
+            log_agent_event(
+                project["id"],
+                "sentry",
+                "ok",
+                f"Marked Sentry issue #{sentry_resolution['issue_id']} as resolved",
+            )
+        else:
+            log_agent_event(
+                project["id"],
+                "sentry",
+                "warn",
+                f"Could not mark Sentry issue #{sentry_issue_id} resolved: {sentry_resolution.get('reason')}",
+            )
+
     import notifier
 
     notifier.notify_incident(
@@ -1013,7 +1042,11 @@ async def _execute_approve_incident(
         to_email=user_email,
         severity=incident["severity"],
     )
-    return {"pr": pr_info, "incident": _serialize_incident(updated)}
+    return {
+        "pr": pr_info,
+        "incident": _serialize_incident(updated),
+        "sentry_resolution": sentry_resolution,
+    }
 
 
 @app.post("/api/incidents/{incident_id}/approve")

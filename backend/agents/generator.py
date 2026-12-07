@@ -303,12 +303,12 @@ def _call_llm_for_diff(
     file_path: str,
     function_name: Optional[str],
     related_code: str = "",
-) -> Optional[str]:
+) -> Tuple[Optional[str], Optional[str]]:
     """Call OpenAI or Gemini to produce a minimal unified diff strictly limited to the located function."""
     openai_key = os.getenv("OPENAI_API_KEY")
     gemini_key = os.getenv("GEMINI_API_KEY")
     if not openai_key and not gemini_key:
-        return None
+        return None, None
 
     fn_constraint = f"the function `{function_name}`" if function_name else "the located function"
     related_section = (
@@ -317,50 +317,59 @@ def _call_llm_for_diff(
         else ""
     )
     prompt = (
-        f"You are an automated minimal code patch generator.\n"
-        f"Fix the bug strictly inside {fn_constraint} in `{file_path}`.\n"
+        f"You are an expert senior engineer and automated minimal code patch generator.\n"
+        f"Fix the root cause of the bug strictly inside {fn_constraint} in `{file_path}`.\n"
         "Rules:\n"
         "1. Output ONLY a valid unified diff starting with `--- a/...` and `+++ b/...`.\n"
         "2. Do NOT modify any code outside the located function.\n"
-        "3. Keep the change minimal and preserve existing business rules and return types.\n"
-        "4. Do NOT include any explanation or prose.\n\n"
+        "3. Write a REAL semantic fix for the root cause — NEVER swallow errors with a lazy `try: ... except Exception: pass`.\n"
+        "4. Preserve existing business rules, API contracts, and return types.\n"
+        "5. Do NOT include any explanation, markdown fences, or prose.\n\n"
         f"Problem statement:\n{redacted_problem}\n\n"
-        f"Target file snippet (`{file_path}`):\n{redacted_snippet[:3500]}"
+        f"Target file (`{file_path}`):\n{redacted_snippet[:6000]}"
         f"{related_section}"
     )
 
     try:
         if openai_key:
+            openai_model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
             resp = httpx.post(
                 "https://api.openai.com/v1/chat/completions",
                 headers={"Authorization": f"Bearer {openai_key}"},
                 json={
-                    "model": os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
+                    "model": openai_model,
                     "messages": [{"role": "user", "content": prompt}],
                     "temperature": 0.1,
                 },
-                timeout=20.0,
+                timeout=25.0,
             )
             if resp.status_code == 200:
-                return _extract_unified_diff_only(resp.json()["choices"][0]["message"]["content"])
+                return _extract_unified_diff_only(resp.json()["choices"][0]["message"]["content"]), openai_model
 
         if gemini_key:
-            model = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
-            resp = httpx.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                params={"key": gemini_key},
-                json={
-                    "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {"temperature": 0.1},
-                },
-                timeout=20.0,
-            )
-            if resp.status_code == 200:
-                text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-                return _extract_unified_diff_only(text)
+            primary_model = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite-preview")
+            candidate_models = list(dict.fromkeys([primary_model, "gemini-3-flash-preview"]))
+            for model in candidate_models:
+                try:
+                    resp = httpx.post(
+                        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                        params={"key": gemini_key},
+                        json={
+                            "contents": [{"parts": [{"text": prompt}]}],
+                            "generationConfig": {"temperature": 0.1},
+                        },
+                        timeout=30.0,
+                    )
+                    if resp.status_code == 200:
+                        text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                        diff_text = _extract_unified_diff_only(text)
+                        if diff_text:
+                            return diff_text, model
+                except Exception:
+                    continue
     except Exception:
-        return None
-    return None
+        return None, None
+    return None, None
 
 
 def generate_patch(
@@ -389,7 +398,7 @@ def generate_patch(
             allowed_span = (start_ln, end_ln)
 
     # 1. Try LLM unified diff first and ACTUALLY APPLY it to `source` (verifying span + valid syntax)
-    llm_diff = _call_llm_for_diff(safe_problem, source or raw_snippet, file_path, located_fn, safe_related)
+    llm_diff, model_used = _call_llm_for_diff(safe_problem, source or raw_snippet, file_path, located_fn, safe_related)
     if llm_diff and source:
         applied = apply_unified_diff(source, llm_diff, allowed_span=allowed_span)
         if applied is not None:
@@ -417,7 +426,8 @@ def generate_patch(
                         "unified_diff": clean_diff,
                         "diff": clean_diff,
                         "new_content": applied,
-                        "explanation": f"LLM-generated minimal patch scoped to `{located_fn or file_path}`.",
+                        "model_used": model_used or "gemini",
+                        "explanation": f"Patch generated by `{model_used or 'gemini'}` scoped to `{located_fn or file_path}`.",
                     }
 
     # 2. Deterministic minimal patch fallback (handles simple & medium-level bugs inside located function)
@@ -465,6 +475,7 @@ def generate_patch(
         "unified_diff": unified_diff,
         "diff": unified_diff,
         "new_content": new_content,
+        "model_used": "heuristic_fallback",
         "explanation": (
             f"Scoped patch limited to `{located_fn}()` in `{file_path}`."
             if located_fn
